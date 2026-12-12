@@ -8,7 +8,7 @@ use anything_core::engine::{Engine, Status, WatchStatus};
 use anything_core::filters::{self, Filter};
 use anything_core::fuzzy::Correction;
 use anything_core::ocr;
-use anything_core::query::{SearchMode, SearchOptions};
+use anything_core::query::{Now, SearchMode, SearchOptions};
 use anything_core::search::{SearchError, SearchRequest, SearchResults, SortKey, Suggestion};
 use anything_core::table::split_path;
 use anything_core::text::format_count;
@@ -22,7 +22,7 @@ use crate::openwith::{self, Program};
 use crate::platform;
 use crate::preview::{PreviewAction, PreviewPane};
 use crate::recall::{self, Chosen, Search, Searches};
-use crate::results::{ResultSet, ResultsView, RowAction};
+use crate::results::{format_time, ResultSet, ResultsView, RowAction};
 use crate::settings::{self, SettingsDialog, Welcome};
 use crate::theme::{self, Palette, ThemeChoice};
 use crate::update::{self, News, Updater};
@@ -1777,14 +1777,37 @@ impl AnythingApp {
                             icons::status_light(ui, palette.good, true).on_hover_text(hint);
                         }
                         WatchStatus::Limited => {
-                            let hint = "The system's limit on watched folders was reached. \
-                                        Changes in some folders are picked up by periodic \
-                                        rescans (or press F5).";
+                            let hint = if status.rescans_automatically {
+                                "The system's limit on watched folders was reached. \
+                                 Changes in some folders are picked up by periodic \
+                                 rescans (or press F5)."
+                            } else {
+                                "The system's limit on watched folders was reached. \
+                                 Changes in some folders are picked up when the \
+                                 folders are checked: press F5."
+                            };
                             ui.label(small("partly live", palette.warning))
                                 .on_hover_text(hint);
                             icons::status_light(ui, palette.warning, false).on_hover_text(hint);
                         }
                         WatchStatus::Off => {}
+                    }
+                    // Where looking for changes is left to be asked for,
+                    // the one who asks is told when that was last done.
+                    if let (false, Some(checked)) =
+                        (status.rescans_automatically, status.last_checked)
+                    {
+                        let now = Now::system().unix_secs;
+                        ui.label(small(
+                            &format!("\u{B7}  checked {}", ago(now.saturating_sub(checked))),
+                            palette.dim,
+                        ))
+                        .on_hover_text(format!(
+                            "All folders were last checked for changes on {}. They are \
+                             checked when you ask: press F5.\n\nSettings \u{2192} Indexing \
+                             has them checked at every start instead.",
+                            format_time(checked.saturating_mul(1_000_000_000))
+                        ));
                     }
                     let mut text = format!("{} files", format_count(status.entries as u64));
                     if status.content_indexed > 0 {
@@ -2420,6 +2443,28 @@ fn copy_means_files(
     selected > 0 && !label_marked && (in_list || !query_marked)
 }
 
+/// How long ago something was, for a line that has room for two words:
+/// `secs` seconds.
+fn ago(secs: i64) -> String {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    let count = |n: i64, one: &str, many: &str| {
+        if n == 1 {
+            format!("{n} {one} ago")
+        } else {
+            format!("{n} {many} ago")
+        }
+    };
+    match secs {
+        // A clock that was set back, too.
+        i64::MIN..MINUTE => "just now".to_string(),
+        MINUTE..HOUR => count(secs / MINUTE, "minute", "minutes"),
+        HOUR..DAY => count(secs / HOUR, "hour", "hours"),
+        _ => count(secs / DAY, "day", "days"),
+    }
+}
+
 fn small(text: &str, color: egui::Color32) -> RichText {
     RichText::new(text).size(12.5).color(color)
 }
@@ -2630,6 +2675,19 @@ impl eframe::App for AnythingApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn how_long_ago_is_said_in_two_words() {
+        assert_eq!(ago(0), "just now");
+        assert_eq!(ago(-500), "just now");
+        assert_eq!(ago(59), "just now");
+        assert_eq!(ago(60), "1 minute ago");
+        assert_eq!(ago(59 * 60 + 59), "59 minutes ago");
+        assert_eq!(ago(3600), "1 hour ago");
+        assert_eq!(ago(23 * 3600 + 3599), "23 hours ago");
+        assert_eq!(ago(86_400), "1 day ago");
+        assert_eq!(ago(40 * 86_400), "40 days ago");
+    }
 
     #[test]
     fn copying_is_about_marked_text_before_it_is_about_files() {

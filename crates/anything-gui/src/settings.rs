@@ -17,6 +17,7 @@ use crate::desktop::hotkey::Hotkey;
 use crate::desktop::{Desktop, HotkeyState, Prefs};
 use crate::icons::{self, Symbol};
 use crate::platform;
+use crate::results::format_time;
 use crate::theme::{Palette, ThemeChoice};
 use crate::update::{self, Updater};
 
@@ -881,6 +882,29 @@ impl SettingsDialog {
         );
         ui.checkbox(&mut self.draft.watch, "Update the index as files change")
             .on_hover_text("Changes are picked up within seconds while Anything is running.");
+        ui.checkbox(
+            &mut self.draft.rescan_automatically,
+            "Check all folders for changes at every start, and from time to time",
+        )
+        .on_hover_text(
+            "Anything goes through every indexed folder when it starts, and now and \
+             then while it runs, to find what changed while it was not looking. Only \
+             files that are new or have changed are read.\n\n\
+             Without this the index is taken as it is until you ask: press F5, or \
+             Rescan now below. That suits a large or slow drive, and an index that \
+             is carried about with its drive. A folder you add is still indexed \
+             right away.",
+        );
+        if !self.draft.rescan_automatically {
+            let checked = match status.last_checked {
+                Some(secs) => format!(
+                    "Folders are checked when you ask (F5). Last checked: {}.",
+                    format_time(secs.saturating_mul(1_000_000_000))
+                ),
+                None => "Folders are checked when you ask (F5).".to_string(),
+            };
+            ui.label(small_note(&checked, palette.dim));
+        }
         if cfg!(windows) {
             self.file_table_option(ui, status, palette);
         }

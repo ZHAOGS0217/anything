@@ -55,6 +55,11 @@ PowerPoint, OpenDocument, RTF, e-books, web pages, plain text and source code
 - **Whole drives in seconds on Windows.** With one setting Anything takes
   the list of an NTFS drive from the drive's own file table instead of
   going through every folder.
+- **Travels with its drive.** Put the program on a memory stick or an
+  external disk and its index stays there with it. Plugged into another
+  computer, under another drive letter, the drive is found as it was
+  indexed — and it is looked through again only when you ask, if you
+  prefer that.
 - **One keystroke away.** Anything can stay in the background, with an icon
   in the notification area (on a Mac, in the menu bar): press
   `Alt+Shift+Space` anywhere and the search box is there. While hidden it
@@ -98,7 +103,9 @@ menu. Tick **Start when I sign in** to have it wait in the background from
 the moment you log on.
 
 Prefer not to install? Unpack `anything-<version>-windows-x64.zip` anywhere
-and start `anything.exe`.
+and start `anything.exe`. Unpacked onto a memory stick or an external disk,
+it can keep its index there as well and take it along; see [On a removable
+drive](#on-a-removable-drive).
 
 If the release you downloaded is not code-signed — its page says so —
 Windows may show a "Windows protected your PC" notice the first time. Choose
@@ -527,6 +534,9 @@ The settings have four pages: **Folders**, **Indexing**, **Filters** and
   that begin with a dot and, on Windows and on a Mac, what the system itself
   marks as hidden (on a Mac that includes the `Library` folder).
 - **Update the index as files change** — on by default.
+- **Check all folders for changes at every start, and from time to time** —
+  on by default. Switched off, the index is taken as it is until you press
+  `F5` or **Rescan now**; see [On a removable drive](#on-a-removable-drive).
 - **List drives from their file table (NTFS)** — Windows only, off by
   default; see [Whole drives on Windows](#whole-drives-on-windows).
 - **Read the contents of files that cloud storage keeps online** and
@@ -909,6 +919,73 @@ Anything use it. The setting is off unless you switch it on.
   names of all files on the drive, including those of other people who use
   the computer; it lists the folders you chose and nothing else.
 
+### On a removable drive
+
+Anything can live on a memory stick or an external disk together with its
+index, and search that drive on whatever computer it is plugged into —
+without going through the drive again each time.
+
+**The index on the drive.** Make a folder named `anything-data` next to the
+program: next to `anything.exe` from the `.zip`, next to the AppImage, next
+to `Anything.app` on a Mac. Or start the program once with `--portable`,
+which makes the folder. A program that finds this folder next to it keeps
+its settings and its index in there and nowhere else, without being told
+again, and `anything-cli` next to it does the same. Without the folder,
+everything is [where it always was](#where-things-are-kept).
+
+**Another drive letter, another computer.** Indexed folders are written
+down by their full paths, and the same stick is `E:` on one computer and
+`F:` on the next, `/media/ann/STICK` here and `/run/media/ben/STICK` there.
+Anything therefore notes where its settings are kept, and when it finds
+them somewhere else, the folders that came along are taken for the folders
+they were. The index of `E:\Photos` is the index of `F:\Photos` from then
+on: nothing is read again, the files you opened before still come first,
+and the folders you left out are still left out. A folder that did not come
+along — the documents of the computer the stick was set up on — stays as it
+was written, and while it is not there its index is kept, as always.
+
+This is not only for sticks. A home folder that was moved to a new computer
+under another user name is found the same way, and so is any folder that
+was moved or renamed together with the settings in it.
+
+**Looking for changes only when you say so.** Normally every start of
+Anything goes through all indexed folders to find what changed while it was
+not running. That is quick on a built-in disk and slow on a large external
+one, and on a drive whose contents only you change, with Anything running,
+it finds nothing. Switch off **Settings → Indexing → Check all folders for
+changes at every start, and from time to time**, and the index is taken as
+it is:
+
+- `F5`, or **Rescan now** in the settings, goes through the folders, and
+  reads what is new or has changed. `anything-cli index` does the same.
+- The status bar says when that was last done: **checked 3 days ago**.
+- A folder you add is still indexed right away, and a folder whose first
+  indexing was cut short is finished at the next start.
+- Changes that happen while Anything is running are still followed as they
+  happen, as long as **Update the index as files change** is on.
+- On the command line the setting is `anything-cli rescans off` (and
+  `rescans on`); in `config.json` it is `"rescan_automatically": false`.
+
+Worth knowing:
+
+- Folders follow the settings when both moved together, which on a
+  removable drive means that the `anything-data` folder is on the same
+  drive as the folders. An index in your home folder does not notice that a
+  stick it indexes has another drive letter today.
+- Anything knows where its settings were from the first time version 0.7
+  runs with them. A stick that was set up with an older version is found
+  again from its second journey on.
+- A folder is taken to have come along when it is there under the new
+  path. If it is there under the old path as well — the computer the stick
+  is plugged into has a drive `E:` of its own — the one that holds the
+  files of the index is the one that is meant. And a drive that is indexed
+  as a whole stays what it is when only the `anything-data` folder is moved
+  to another place on it.
+- On a Mac, an application that was downloaded and never moved with the
+  Finder is run by macOS from a copy somewhere else, where it finds no
+  folder next to it. Move `Anything.app` to the drive with the Finder
+  first.
+
 ## Command line
 
 `anything-cli` works with the same index as the window.
@@ -930,6 +1007,8 @@ anything-cli exclude                         # list the excluded folders; `exclu
 anything-cli index ~ --exclude ~/Downloads   # add a folder, leaving one in it out from the start
 anything-cli cloud                           # files that cloud storage keeps online, and the cloud folders on this computer
 anything-cli cloud on --max-size 100         # read their contents too: fetch each once, read it, give it back; `cloud off` stops
+anything-cli rescans off                     # look for changes only when asked (`index` asks); `rescans on` at every start again
+anything-cli --portable index /media/me/STICK/Photos   # keep settings and index in `anything-data` next to the program, from now on
 anything-cli watch                           # keep the index current until Ctrl-C
 anything-cli index --no-ocr ~/Scans          # the same, leaving text recognition for a later run
 anything-cli extract report.pdf              # print the text Anything reads from a file, scans included
@@ -956,6 +1035,7 @@ anything quarterly report    # open the window with this search
 anything --toggle            # show the window, or hide it if it is in front
 anything --background        # start without a window (what "start when I sign in" runs)
 anything --quit              # stop the Anything that is running
+anything --portable          # keep settings and index next to the program from now on
 ```
 
 If Anything is already running, each of these is passed on to it.
@@ -1037,17 +1117,25 @@ searches](#recent-and-saved-searches), and `filters.json` your
 of them can be deleted while Anything is not running, and none ever
 leaves the computer. One that Anything cannot make sense of is not thrown
 away: it is put aside under the same name with `.bad` at the end, and a
-new one begun.
+new one begun. `place.json` is a note of the folder the settings are in,
+by which Anything tells that they were [carried somewhere
+else](#on-a-removable-drive).
 
 In the index folder, `fetched` holds the copy of the one file from [a
 cloud folder](#cloud-folders) that is being read just then, and nothing
-the rest of the time.
+the rest of the time, and `checked.json` says when each indexed folder was
+last gone through for changes.
 
-The index can always be deleted; it is rebuilt on the next start. Both
-programs accept `--data-dir <folder>` to keep settings and index somewhere
-else — on a USB stick next to the portable program, for example. The
-environment variables `ANYTHING_CONFIG_DIR` and `ANYTHING_DATA_DIR` do the
-same separately.
+The index can always be deleted; it is rebuilt on the next start.
+
+A folder named `anything-data` next to the program takes the place of all
+of the above: settings in it, the index in `anything-data/data` (see [On a
+removable drive](#on-a-removable-drive)). Both programs also accept
+`--data-dir <folder>` to keep settings and index in a folder of your
+choosing, laid out the same way, and the environment variables
+`ANYTHING_CONFIG_DIR` and `ANYTHING_DATA_DIR` name the two places
+separately. What is said on the command line comes first, then the
+environment, then the folder next to the program.
 
 The window is drawn with the GPU (Vulkan, DirectX or Metal through wgpu) and
 falls back to OpenGL by itself. To force one, set `ANYTHING_RENDERER` to
@@ -1058,7 +1146,9 @@ falls back to OpenGL by itself. To force one, set `ANYTHING_RENDERER` to
 - The index is only updated while Anything (or `anything-cli watch`) runs —
   which is all the time if you let it [stay in the background](#always-at-hand).
   Each start checks all folders for changes; with nothing changed that
-  takes about a tenth of a second for 40,000 files.
+  takes about a tenth of a second for 40,000 files. On a large or slow
+  drive it takes longer, and can be [left to be asked
+  for](#on-a-removable-drive).
 - On Linux the number of folders that can be watched is limited by
   `fs.inotify.max_user_watches`. When the limit is reached the status bar
   shows "partly live" and the remaining folders are covered by periodic
@@ -1066,7 +1156,8 @@ falls back to OpenGL by itself. To force one, set `ANYTHING_RENDERER` to
   `echo fs.inotify.max_user_watches=1048576 | sudo tee /etc/sysctl.d/90-anything.conf && sudo sysctl --system`
 - Network drives and removable disks can be indexed. While one is
   disconnected its files stay in the index, and they are checked again when
-  it returns.
+  it returns. A removable disk can also carry Anything and its index
+  itself; see [On a removable drive](#on-a-removable-drive).
 - Symbolic links and junctions are listed but not followed, so nothing is
   indexed twice.
 - A file that cloud storage keeps online (a cloud next to it in the

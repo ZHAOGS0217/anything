@@ -192,6 +192,118 @@ online](#files-kept-online-cloudrs-cloudfoldersrs).
 A file is considered changed when its size or modification time differs, so
 a re-scan of an unchanged tree does no reading at all.
 
+What a full scan did not see is removed at its end, with two exceptions
+that both are about folders that only seem to be empty. A folder that
+could not be listed for another reason than not being there keeps what
+the index has below it. And a scan whose own folder is not there at the
+end removes nothing at all: a drive that is pulled out on the way looks
+like one folder after the other having been deleted, and is treated like
+a folder that is not there when its scan begins — it is listed among the
+missing ones, and its index is kept for when it is back.
+
+### When the folders are gone through (`checked.rs`)
+
+A full scan of an indexed folder happens for one of these reasons: the
+folder was added, the rules of what is indexed changed, the user asked
+(`F5`, **Rescan now**, `anything-cli index`), the engine started, the
+clock says so (every 12 hours where everything is watched, every 30
+minutes where not), or the watcher lost events. The last three are the
+engine's own idea, and `rescan_automatically` in the configuration turns
+all three off: the index is then taken as it is until somebody asks.
+`EngineOptions::check_now` is the asking of a program that was started to
+bring the index up to date, which is what `anything-cli index` is.
+
+Taking an index as it is supposes that it is one. A folder whose first
+scan never came to its end — the program was closed in the middle — has
+rows in the table and nothing that says they are all of them. So the end
+of every full scan is put on record, by folder, in `checked.json` in the
+index folder, and at the start a folder without a record is gone through
+whatever the configuration says; so is everything when the table could
+not be loaded. The record is written right after the table is saved and
+never before, so that a time in it is never newer than what the table on
+disk holds, and it is deleted with a table that was lost. It also lets
+the status say since when all folders have been gone through
+(`Status::last_checked`), which is what the status bar shows to somebody
+who decides for themselves when to look again.
+
+A scan does two things besides listing that have to be done without it.
+It notices that a folder is not there, so that the settings can say so:
+at the start, folders that are not scanned are looked at once for that.
+And on Linux it is the scan that places the watches, folder by folder
+(see above). For folders that are not scanned the watches are placed on
+the folders the table knows instead, on a thread of their own
+(`take_as_found`): what the index has is followed, and what was made
+while nobody looked is not in the index and is not watched, until
+somebody asks. The same is done when watching is switched on while the
+program runs, which used to take effect at the next start only.
+
+### An index that was carried somewhere else (`place.rs`)
+
+Indexed folders are written down by their full paths: in `config.json`,
+in the directory records of the table, in `opened.json`. A full path is
+only good where it was written. A memory stick that holds the program,
+its index and the folders is `E:` on one computer and `F:` on the next;
+a home folder restored under another user name is the same folder under
+another path.
+
+`place.json` next to the settings notes the folder the settings are in.
+When `Engine::open` finds them in another one, the two are compared from
+the end: of `E:\Tools\anything-data` and `F:\Tools\anything-data`,
+`Tools\anything-data` is common, and what is left says that `E:\` became
+`F:\` (`Move::between`). An indexed folder under the old path whose
+counterpart under the new one is a folder *that is there* becomes that
+counterpart (`place::follow`), and the excluded folders and path patterns
+inside it go along. A folder without a counterpart stays as written: it
+was somewhere else all along. Paths are handled as text in parts, with
+the separator and the case rule of the system as parameters, so the
+Windows cases are tested on Linux.
+
+Both may be there, the folder as written and its counterpart
+(`place::came_along`). When one lies inside the other, nothing went
+anywhere: the settings were moved into a folder further down on a drive
+that is indexed as a whole, and `E:\` has not become `E:\Tools`.
+Otherwise the table is asked for some names of what it has right in the
+folder, and the folder is the one of the two in which more of them are
+found — the old `E:\` is a disk of the computer the stick is plugged into
+now, and has none. With as many in both, a copy, the one next to the
+settings is meant.
+
+For the folders that followed, the engine then moves what goes by their
+paths: `FileTable::move_root` rewrites the directory records below the
+root (rows, ids and the content index are untouched, so nothing is read
+again), `Usage::follow` and `Checked::follow` rename their entries. The
+writer of the index puts this on disk in an order that a crash cannot
+turn into a loss: the table first, then the configuration, then the two
+records, and the note last. A table that is ahead of its configuration
+is brought in line by the next start, which derives the same moves and
+finds nothing left to move in the table; a configuration ahead of its
+table would have had the folders removed from the index as "no longer
+configured". An engine that only reads — `anything-cli search`, a second
+window — follows in memory and writes nothing, and applies the moves
+again to every table it reloads.
+
+Two limits. The comparison is between places of the *settings*: an index
+kept in the home folder does not notice that a stick it indexes has
+another drive letter today (that would take knowing drives apart from
+their letters). And the content index stores the folder path of each
+document as text, for searches that mix words from the path with words
+from the contents; that text is not rewritten, so the words of the part
+of a path that changed (`ann`, `ben`) are matched as they were when the
+file was read, until it is read again. Names and paths as such are
+matched from the table and are right at once.
+
+### Where things are kept (`config.rs`)
+
+`DataPaths` says where the settings and the index are. On the command
+line `--data-dir` names one folder for both; otherwise
+`DataPaths::for_program` decides: the environment variables first, then
+the folder `anything-data` next to the program if there is one, then the
+places of the system. "Next to the program" is next to the application
+bundle on a Mac and next to the AppImage for a program that came out of
+one (`program_file`; the window has its own account of the image it runs
+from, `appimage.rs`). `--portable` makes the folder and is otherwise the
+same as finding it.
+
 ### Listing a drive from its file table (`ntfs/`)
 
 On Windows, step 1 can take the listings of a whole NTFS drive from the

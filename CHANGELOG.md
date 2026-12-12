@@ -25,6 +25,41 @@
     `filters remove NAME`, `filters reset`.
   - The filters are kept in `filters.json` next to the settings, once
     they are not the standard ones any more.
+- **On a removable drive.** Anything can be carried about on a memory
+  stick or an external disk together with its index, and finds the drive
+  as it was indexed on whatever computer it is plugged into.
+  - **The index next to the program.** A folder named `anything-data` next
+    to the program — next to `anything.exe` from the `.zip`, next to the
+    AppImage, next to `Anything.app` — holds settings and index from then
+    on, without `--data-dir` having to be given at every start. Make the
+    folder, or start the program once with `--portable`, which makes it.
+    `anything-cli` next to it uses the same folder.
+  - **Another drive letter, another computer.** Anything notes where its
+    settings are kept (`place.json` next to them). Found somewhere else —
+    `F:` instead of `E:`, `/run/media/ben/STICK` instead of
+    `/media/ann/STICK`, a home folder under another name — the indexed
+    folders that came along are taken for the folders they were: their
+    index is kept as it is, nothing is read again, what was opened before
+    still comes first, and the folders left out inside them still are.
+    Folders that did not come along stay as they were written; where a
+    folder is there under both paths, the one with the indexed files in
+    it is the one that is meant.
+  - **Looking for changes only when asked.** **Settings → Indexing →
+    Check all folders for changes at every start, and from time to time**
+    can be switched off. The index is then taken as it is — nothing is
+    gone through at the start or by the clock — until `F5`, **Rescan
+    now** or `anything-cli index` asks, and the status bar says when that
+    was last done. A folder that was just added, or whose first indexing
+    was cut short, is still gone through by itself, and changes that
+    happen while Anything runs are still followed. `anything-cli rescans
+    off` and `rescans on` are the setting on the command line, and
+    `anything-cli status` shows when the folders were last checked.
+- A drive that is unplugged while Anything is going through it keeps its
+  index. The folders that could no longer be listed were taken for
+  deleted before, and their files had to be read again when the drive
+  was back.
+- Switching **Update the index as files change** on while Anything is
+  running now takes effect at once, not at the next start.
 
 ## 0.6.0
 

@@ -46,6 +46,11 @@ Options:
                         (for a keyboard shortcut of your desktop)
       --quit            Stop the Anything that is running
       --data-dir <DIR>  Keep configuration and index in DIR
+      --portable        Keep configuration and index in the folder
+                        anything-data next to this program, and make that
+                        folder if it is not there. Once it is there it is
+                        used without this: the program can be carried
+                        about with its index, on a memory stick for one
   -v, --verbose         Also write log messages to the terminal
   -h, --help            Show this help
   -V, --version         Show the version
@@ -67,6 +72,8 @@ enum Action {
 
 struct Args {
     data_dir: Option<PathBuf>,
+    /// Make the folder next to the program that makes it portable.
+    portable: bool,
     query: Option<String>,
     verbose: bool,
     action: Action,
@@ -81,6 +88,7 @@ enum Parsed {
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Parsed, String> {
     let mut parsed = Args {
         data_dir: None,
+        portable: false,
         query: None,
         verbose: false,
         action: Action::Show,
@@ -106,6 +114,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Parsed, String> {
             desktop::autostart::BACKGROUND_FLAG => parsed.action = Action::Background,
             "--toggle" => parsed.action = Action::Toggle,
             "--quit" => parsed.action = Action::Quit,
+            "--portable" => parsed.portable = true,
             "--data-dir" => {
                 let dir = args.next().ok_or("--data-dir needs a folder")?;
                 parsed.data_dir = Some(PathBuf::from(dir));
@@ -120,6 +129,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Parsed, String> {
                 }
             }
         }
+    }
+    if parsed.portable && parsed.data_dir.is_some() {
+        return Err("--portable and --data-dir name two places; give one".into());
     }
     if !words.is_empty() {
         if parsed.action != Action::Show {
@@ -182,6 +194,31 @@ fn on_message(desktop: &Desktop, message: Message) {
 }
 
 /// Tell the user about a problem that prevents the program from starting.
+/// Where configuration and index are: where the command line says, else in
+/// the folder next to the program that makes it portable, else where the
+/// system has such things. Next to the program is next to the AppImage for
+/// a program that came out of one, and next to the application bundle on a
+/// Mac.
+fn data_paths(args: &Args) -> Result<DataPaths, String> {
+    if let Some(dir) = &args.data_dir {
+        return Ok(DataPaths::in_dir(dir));
+    }
+    let program = match appimage::image() {
+        Some(image) => Some(image.path.clone()),
+        None => std::env::current_exe().ok(),
+    };
+    if args.portable {
+        let folder = program
+            .as_deref()
+            .and_then(anything_core::config::portable_folder)
+            .ok_or("--portable: cannot tell where this program is")?;
+        std::fs::create_dir_all(&folder)
+            .map_err(|e| format!("--portable: cannot make {}: {e}", folder.display()))?;
+        return Ok(DataPaths::in_dir(&folder));
+    }
+    Ok(DataPaths::for_program(program.as_deref()))
+}
+
 fn fatal(message: &str) {
     log::error!("{message}");
     eprintln!("anything: {message}");
@@ -217,9 +254,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let paths = match &args.data_dir {
-        Some(dir) => DataPaths::in_dir(dir),
-        None => DataPaths::default_locations(),
+    let paths = match data_paths(&args) {
+        Ok(paths) => paths,
+        Err(message) => {
+            fatal(&message);
+            return ExitCode::from(2);
+        }
     };
 
     // One Anything per index: if it is running, it gets the request.
@@ -300,6 +340,7 @@ fn main() -> ExitCode {
         read_only: false,
         worker_exe: std::env::current_exe().ok(),
         live: true,
+        check_now: false,
         recognition: Recognition::Detect,
         file_tables: FileTables::System {
             helper: std::env::current_exe().ok(),
@@ -526,6 +567,12 @@ mod tests {
         assert!(matches!(parse(&["--version"]), Ok(Parsed::Print(_))));
         assert!(parse(&["--nope"]).is_err());
         assert!(parse(&["--data-dir"]).is_err());
+        assert!(parse(&["--portable", "--data-dir", "/d"]).is_err());
+        let Ok(Parsed::Run(args)) = parse(&["--portable", "report"]) else {
+            panic!("expected a run");
+        };
+        assert!(args.portable && args.data_dir.is_none());
+        assert_eq!(args.query.as_deref(), Some("report"));
     }
 
     #[test]

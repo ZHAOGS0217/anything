@@ -828,3 +828,250 @@ fn scans_and_pictures_are_read() {
     let text = sandbox.ok(&["extract", note.to_str().unwrap()]);
     assert!(text.contains("walrus exhibition"), "{text}");
 }
+
+#[test]
+fn going_through_the_folders_is_left_to_be_asked_for() {
+    let sandbox = Sandbox::new();
+    sandbox.index();
+    let state = sandbox.ok(&["rescans"]);
+    assert!(state.contains("from time to time: on"), "{state}");
+    assert!(state.contains("again at every start"), "{state}");
+    let status = sandbox.ok(&["status"]);
+    assert!(status.contains("Checked:"), "{status}");
+    assert!(status.contains("again at every start"), "{status}");
+
+    sandbox.ok(&["rescans", "off"]);
+    let state = sandbox.ok(&["rescans"]);
+    assert!(state.contains("from time to time: off"), "{state}");
+    assert!(state.contains("only when asked"), "{state}");
+    let status = sandbox.ok(&["status"]);
+    assert!(status.contains("only when asked"), "{status}");
+
+    // Something happens while nobody looks.
+    std::fs::write(sandbox.docs.join("unseen.txt"), "nocturnal aardvarks").unwrap();
+    assert!(sandbox.names(&["aardvarks"]).is_empty());
+    // A command that changes the index for another reason does not look
+    // either, …
+    let other = sandbox.docs.parent().unwrap().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("extra.txt"), "migrating pelicans").unwrap();
+    sandbox.ok(&["roots", "add", other.to_str().unwrap()]);
+    assert_eq!(sandbox.names(&["pelicans"]), ["extra.txt"]);
+    assert!(sandbox.names(&["aardvarks"]).is_empty());
+    // … and `index` is the asking.
+    sandbox.ok(&["index"]);
+    assert_eq!(sandbox.names(&["aardvarks"]), ["unseen.txt"]);
+
+    // Switched on again, the folders are gone through then and there.
+    std::fs::write(sandbox.docs.join("later.txt"), "diurnal meerkats").unwrap();
+    sandbox.ok(&["rescans", "on"]);
+    assert_eq!(sandbox.names(&["meerkats"]), ["later.txt"]);
+    let state = sandbox.ok(&["rescans"]);
+    assert!(state.contains("from time to time: on"), "{state}");
+}
+
+/// A path without the `\\?\` that Windows puts in front of one that it
+/// was asked to spell out: nobody types that, and no program is started by
+/// it.
+fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+/// The tool in a folder of its own with documents next to it, as on a
+/// memory stick, and a home that is somewhere else.
+struct Stick {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    /// The folder that is the stick, wherever it is just now.
+    at: PathBuf,
+}
+
+impl Stick {
+    fn new() -> Stick {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = plain(tmp.path().canonicalize().unwrap());
+        let at = root.join("media").join("at-anns").join("STICK");
+        std::fs::create_dir_all(at.join("tools")).unwrap();
+        std::fs::create_dir_all(at.join("Docs").join("letters")).unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let stick = Stick {
+            _tmp: tmp,
+            root,
+            at,
+        };
+        // The same file under another name where that can be had.
+        let program = stick.program();
+        if std::fs::hard_link(BIN, &program).is_err() {
+            std::fs::copy(BIN, &program).unwrap();
+        }
+        std::fs::write(stick.file("notes.txt"), "holiday lighthouses").unwrap();
+        std::fs::write(stick.file("letters/aunt.txt"), "dear aunt agatha").unwrap();
+        stick
+    }
+
+    fn program(&self) -> PathBuf {
+        self.at
+            .join("tools")
+            .join(Path::new(BIN).file_name().unwrap())
+    }
+
+    fn docs(&self) -> String {
+        self.at.join("Docs").to_str().unwrap().to_string()
+    }
+
+    /// A file among the documents, as its path is printed.
+    fn file(&self, name: &str) -> String {
+        let mut path = self.at.join("Docs");
+        path.extend(name.split('/'));
+        path.to_str().unwrap().to_string()
+    }
+
+    /// The stick is plugged in somewhere else.
+    fn carry(&mut self, to: &str) {
+        let mut to_folder = self.root.clone();
+        to_folder.extend(to.split('/'));
+        let to = to_folder;
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        // Windows lets go of a program's files a moment after it ended, and
+        // does not move a folder before that.
+        let started = std::time::Instant::now();
+        while let Err(e) = std::fs::rename(&self.at, &to) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the stick does not move: {e}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        self.at = to;
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let home = self.root.join("home");
+        Command::new(self.program())
+            .args(args)
+            .env_remove("ANYTHING_CONFIG_DIR")
+            .env_remove("ANYTHING_DATA_DIR")
+            .env_remove("APPIMAGE")
+            .env_remove("APPDIR")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("share"))
+            .env("APPDATA", home.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", home.join("AppData/Local"))
+            .output()
+            .expect("failed to run the copy of anything-cli")
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(
+            output.status.success(),
+            "anything-cli {args:?} failed ({}):\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The paths found, as they are printed.
+    fn found(&self, word: &str) -> Vec<String> {
+        let output = self.run(&["search", "--paths-only", word]);
+        let mut paths: Vec<String> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        paths.sort();
+        paths
+    }
+}
+
+#[test]
+fn a_folder_next_to_the_program_makes_it_portable() {
+    let stick = Stick::new();
+    let folder = stick.at.join("tools").join("anything-data");
+    let in_folder = |status: &str| {
+        status
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("anything-data"))
+    };
+    // Without the folder, things are where the system has them.
+    let status = stick.ok(&["status"]);
+    assert!(!in_folder(&status), "{status}");
+    assert!(!folder.exists());
+
+    // Said once, …
+    stick.ok(&["--portable", "index", &stick.docs()]);
+    assert!(folder.join("config.json").is_file());
+    assert!(folder.join("data").join("files.bin").is_file());
+    // … and found without being said from then on.
+    let status = stick.ok(&["status"]);
+    assert!(in_folder(&status), "{status}");
+    assert_eq!(stick.found("lighthouses").len(), 1);
+    // Saying it again changes nothing.
+    assert_eq!(stick.ok(&["--portable", "status"]), status);
+
+    // A folder that is named on the command line comes first.
+    let elsewhere = stick.root.join("elsewhere");
+    let status = stick.ok(&["--data-dir", elsewhere.to_str().unwrap(), "status"]);
+    assert!(status.contains("elsewhere"), "{status}");
+    assert!(!in_folder(&status), "{status}");
+    // And the two cannot both be meant.
+    let both = stick.run(&["--portable", "--data-dir", "x", "status"]);
+    assert_eq!(both.status.code(), Some(2));
+
+    // A folder that somebody simply made does the same.
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(!in_folder(&stick.ok(&["status"])));
+    std::fs::create_dir(&folder).unwrap();
+    assert!(in_folder(&stick.ok(&["status"])));
+}
+
+#[test]
+fn an_index_on_a_stick_is_found_wherever_the_stick_is() {
+    let mut stick = Stick::new();
+    stick.ok(&["--portable", "index", &stick.docs()]);
+    stick.ok(&["rescans", "off"]);
+    let was = stick.docs();
+    assert_eq!(stick.found("lighthouses"), [stick.file("notes.txt")]);
+
+    stick.carry("run/media/at-bens/STICK");
+    std::fs::write(stick.file("unseen.txt"), "nocturnal aardvarks").unwrap();
+    // Found where it is now, without anything having been gone through
+    // or written: a search only reads.
+    assert_eq!(stick.found("lighthouses"), [stick.file("notes.txt")]);
+    assert_eq!(stick.found("agatha"), [stick.file("letters/aunt.txt")]);
+    assert!(stick.found("aardvarks").is_empty());
+    let config = stick
+        .at
+        .join("tools")
+        .join("anything-data")
+        .join("config.json");
+    assert!(std::fs::read_to_string(&config)
+        .unwrap()
+        .contains("at-anns"));
+    let status = stick.ok(&["status"]);
+    assert!(status.contains(&stick.docs()), "{status}");
+    assert!(!status.contains(&was), "{status}");
+    assert!(status.contains("only when asked"), "{status}");
+
+    // Asked, the folder is gone through where it is, and that is written
+    // down.
+    let summary = stick.ok(&["index"]);
+    assert!(summary.contains("contents of 3 files"), "{summary}");
+    assert_eq!(stick.found("aardvarks").len(), 1);
+    let config = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        config.contains("at-bens") && !config.contains("at-anns"),
+        "{config}"
+    );
+
+    // And once more, to a place that has nothing in common with the last.
+    stick.carry("mnt/usb");
+    assert_eq!(stick.found("lighthouses"), [stick.file("notes.txt")]);
+}

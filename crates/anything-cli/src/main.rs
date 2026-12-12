@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anstyle::{AnsiColor, Style};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
-use anything_core::config::{path_is_within, Config, DataPaths};
+use anything_core::config::{path_is_within, portable_folder, program_file, Config, DataPaths};
 use anything_core::engine::{Engine, EngineOptions, FileTables, Recognition, Status};
 use anything_core::extract::{extract_document, ExtractError, ExtractOptions};
 use anything_core::filetypes::{content_kind_for_name, is_ocr_image_name, ContentKind};
@@ -34,6 +34,13 @@ struct Cli {
     /// Keep configuration and index in DIR instead of the default location
     #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
+
+    /// Keep configuration and index in the folder `anything-data` next to
+    /// this program, and make that folder if it is not there. Once it is
+    /// there it is used without this: the program can be carried about
+    /// with its index, on a memory stick for one
+    #[arg(long, global = true, conflicts_with = "data_dir")]
+    portable: bool,
 
     /// Print diagnostic messages (repeat for more)
     #[arg(short, long, global = true, action = ArgAction::Count)]
@@ -89,6 +96,13 @@ enum Command {
         #[command(subcommand)]
         action: Option<FiltersAction>,
     },
+    /// Show whether the folders are gone through for changes at every
+    /// start and from time to time, or leave that to be asked for
+    /// (`anything-cli index` asks, and so does F5 in the window)
+    Rescans {
+        #[command(subcommand)]
+        action: Option<RescansAction>,
+    },
     /// Keep the index up to date until interrupted (Ctrl-C)
     Watch,
     /// Print the text Anything extracts from a file
@@ -127,6 +141,18 @@ enum CloudAction {
         max_size: Option<u64>,
     },
     /// Fetch nothing any more. What was read stays searchable.
+    Off,
+}
+
+#[derive(Subcommand)]
+enum RescansAction {
+    /// Go through all folders whenever Anything starts, and from time to
+    /// time while it runs (this is how it is unless switched off)
+    On,
+    /// Go through the folders only when asked. What is in the index is
+    /// taken as it is until then: nothing is looked at when Anything
+    /// starts, which suits a large or slow drive, and an index that is
+    /// carried about with its drive
     Off,
 }
 
@@ -308,9 +334,12 @@ fn main() -> ExitCode {
     };
     anything_core::logging::init(level, None, true);
 
-    let paths = match &cli.data_dir {
-        Some(dir) => DataPaths::in_dir(dir),
-        None => DataPaths::default_locations(),
+    let paths = match data_paths(&cli) {
+        Ok(paths) => paths,
+        Err(message) => {
+            eprintln!("anything-cli: {message}");
+            return ExitCode::from(2);
+        }
     };
     let result = match cli.command {
         Command::Index {
@@ -325,6 +354,7 @@ fn main() -> ExitCode {
         Command::Exclude { action } => cmd_exclude(paths, action),
         Command::Cloud { action } => cmd_cloud(paths, action),
         Command::Filters { action } => cmd_filters(&paths, action),
+        Command::Rescans { action } => cmd_rescans(paths, action),
         Command::Watch => cmd_watch(paths),
         Command::Extract {
             file,
@@ -347,14 +377,38 @@ fn main() -> ExitCode {
 
 type CmdResult = Result<ExitCode, String>;
 
-fn open(paths: DataPaths, read_only: bool, live: bool) -> Result<Engine, String> {
-    open_with(paths, read_only, live, Recognition::Detect)
+/// Where configuration and index are: where the command line says, else in
+/// the folder next to the program that makes it portable, else where the
+/// system has such things.
+fn data_paths(cli: &Cli) -> Result<DataPaths, String> {
+    if let Some(dir) = &cli.data_dir {
+        return Ok(DataPaths::in_dir(dir));
+    }
+    let program = program_file();
+    if cli.portable {
+        let folder = program
+            .as_deref()
+            .and_then(portable_folder)
+            .ok_or("--portable: cannot tell where this program is")?;
+        std::fs::create_dir_all(&folder)
+            .map_err(|e| format!("--portable: cannot make {}: {e}", folder.display()))?;
+        return Ok(DataPaths::in_dir(&folder));
+    }
+    Ok(DataPaths::for_program(program.as_deref()))
 }
 
+fn open(paths: DataPaths, read_only: bool, live: bool) -> Result<Engine, String> {
+    open_with(paths, read_only, live, false, Recognition::Detect)
+}
+
+/// `check_now`: the command is there to bring the index up to date, so
+/// the folders are gone through whether the settings leave that to be
+/// asked for or not.
 fn open_with(
     paths: DataPaths,
     read_only: bool,
     live: bool,
+    check_now: bool,
     recognition: Recognition,
 ) -> Result<Engine, String> {
     Engine::open(EngineOptions {
@@ -362,6 +416,7 @@ fn open_with(
         read_only,
         worker_exe: std::env::current_exe().ok(),
         live,
+        check_now,
         recognition,
         // Read when this is run by an administrator; a command never asks
         // to become one.
@@ -610,7 +665,7 @@ fn cmd_index(
     } else {
         Recognition::Detect
     };
-    let engine = open_with(paths, false, false, recognition)?;
+    let engine = open_with(paths, false, false, true, recognition)?;
     if engine.is_read_only() {
         return Err(OWNED_ELSEWHERE.into());
     }
@@ -648,6 +703,65 @@ fn cmd_index(
     }
     print_summary(&status, &engine.config(), no_ocr);
     println!("done in {:.1} s", started.elapsed().as_secs_f64());
+    Ok(if was_interrupted {
+        ExitCode::from(130)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn cmd_rescans(paths: DataPaths, action: Option<RescansAction>) -> CmdResult {
+    let Some(action) = action else {
+        let engine = open(paths, true, false)?;
+        let status = engine.status();
+        println!(
+            "Going through the folders at every start and from time to time: {}",
+            if status.rescans_automatically {
+                "on"
+            } else {
+                "off"
+            }
+        );
+        if !engine.config().roots.is_empty() {
+            println!("Last gone through: {}", checked_line(&status));
+        }
+        if status.rescans_automatically {
+            println!(
+                "\nEvery start of Anything looks at all folders for what has changed, \
+                 and reads\nwhat is new. With `anything-cli rescans off` that is left to \
+                 be asked for:\nthe index is taken as it is, and brought up to date by \
+                 `anything-cli index`\nor by F5 in the window. Changes that happen while \
+                 Anything runs are\nfollowed either way."
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    // Not gone through for having been opened: `on` does that by itself,
+    // and `off` is said by somebody who does not want it.
+    let engine = open(paths, false, false)?;
+    if engine.is_read_only() {
+        return Err(OWNED_ELSEWHERE.into());
+    }
+    let mut config = engine.config();
+    config.rescan_automatically = matches!(action, RescansAction::On);
+    let on = config.rescan_automatically;
+    engine.set_config(config).map_err(|e| e.to_string())?;
+    if on {
+        eprintln!("the folders are gone through at every start and from time to time");
+    } else {
+        eprintln!(
+            "the folders are gone through only when asked: `anything-cli index`, \
+             or F5 in the window"
+        );
+    }
+    let interrupted = install_interrupt_flag();
+    follow_progress(&engine, &interrupted);
+    let was_interrupted = interrupted.load(Ordering::Relaxed);
+    engine.shutdown();
+    if was_interrupted {
+        println!("interrupted; progress so far is saved");
+    }
+    print_summary(&engine.status(), &engine.config(), false);
     Ok(if was_interrupted {
         ExitCode::from(130)
     } else {
@@ -700,6 +814,9 @@ fn cmd_status(paths: DataPaths) -> CmdResult {
         let label = if i == 0 { "Left out:" } else { "" };
         println!("{label:<15} {folder}");
     }
+    if !config.roots.is_empty() {
+        println!("Checked:        {}", checked_line(&status));
+    }
     println!(
         "Entries:        {} files and folders",
         format_count(status.entries as u64)
@@ -740,6 +857,27 @@ fn cmd_status(paths: DataPaths) -> CmdResult {
         println!("Index problem:  cannot be written at the moment ({error})");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// One line on when the folders were last gone through for changes, and
+/// when they are again.
+fn checked_line(status: &Status) -> String {
+    let when = match status.last_checked {
+        Some(secs) => chrono::DateTime::from_timestamp(secs, 0)
+            .map(|utc| {
+                utc.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_default(),
+        None => "not all folders have been gone through yet".to_string(),
+    };
+    let again = if status.rescans_automatically {
+        "again at every start"
+    } else {
+        "again only when asked: `anything-cli index`, or F5 in the window"
+    };
+    format!("{when}; {again}")
 }
 
 /// One line on the files that cloud storage keeps online.
