@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Makes the home folder that the demo video searches.
 
-Usage: make_corpus.py OUT_DIR [--small]
+Usage: make_corpus.py OUT_DIR [--small] [--drive DRIVE_DIR]
 
 A few dozen documents written by hand (budgets, a project, a journey, scans
 and a photographed receipt), and around them some forty thousand files of
 the kind a home folder fills up with (notes, source code, music), so that
 the times the program shows are those of a real search. `--small` leaves
 those out.
+
+`--drive` also makes, in a folder of its own, what a family keeps in a
+cloud drive: the papers of a household, a journal and photographs.
+scripts/demo/linux-shots.sh mounts that folder as a cloud drive inside the
+home folder. (None of the words that the video searches the home folder
+for is in there.)
 
 Requires python-docx, python-pptx, openpyxl, reportlab and Pillow, and, for
 the older and the OpenDocument formats, LibreOffice (soffice) on PATH; where
@@ -24,6 +30,9 @@ import zipfile
 
 out = os.path.abspath(sys.argv[1])
 small = "--small" in sys.argv[2:]
+drive = None
+if "--drive" in sys.argv[2:]:
+    drive = os.path.abspath(sys.argv[sys.argv.index("--drive") + 1])
 os.makedirs(out, exist_ok=True)
 random.seed(4471)
 NOW = time.time()
@@ -556,9 +565,206 @@ def fill():
 if not small:
     print(f"{fill()} more files")
 
-# A folder is as old as the newest thing in it.
-for folder, _, files in os.walk(out, topdown=False):
-    inside = [os.path.getmtime(os.path.join(folder, name)) for name in os.listdir(folder)]
-    if inside:
-        os.utime(folder, (max(inside), max(inside)))
+def settle(top):
+    """A folder is as old as the newest thing in it."""
+    for folder, _, files in os.walk(top, topdown=False):
+        inside = [os.path.getmtime(os.path.join(folder, name)) for name in os.listdir(folder)]
+        if inside:
+            os.utime(folder, (max(inside), max(inside)))
+
+
+settle(out)
 print(out)
+
+# ------------------------------------------------------------ a cloud drive
+# What is searched for in it is a warranty: one file has the word in its
+# name, the others in what they say — a quote, a table, a booklet, a letter
+# that was scanned and a label that was photographed.
+if drive:
+    home, out = out, drive   # path(), write() and pdf() write there from here on
+    os.makedirs(out, exist_ok=True)
+
+    pdf(("Household", "Warranty dishwasher.pdf"), "Warranty certificate", [
+        "Fjord Appliances &nbsp;&middot;&nbsp; 21 Mill Lane &nbsp;&middot;&nbsp; Bristol",
+        "This certificate confirms a <b>warranty of five years</b> on parts and labour for "
+        "the appliance below, counted from the day it was delivered.",
+        [["Appliance", "Dishwasher, model FD 60 Quiet"], ["Serial number", "60-2291-0471"],
+         ["Delivered", "9 November 2026"], ["Warranty until", "8 November 2031"]],
+        "<b>What is covered.</b> Faults in materials and workmanship, the pump, the heating "
+        "element and the electronics. A repair is done at home within five working days.",
+        "<b>What is not covered.</b> Damage from frost or limescale, and repairs by anybody "
+        "other than our own engineers.",
+        "<b>To make a claim,</b> call 0117 496 0123 with the serial number at hand. Keep this "
+        "certificate together with the proof of purchase.",
+    ], 33)
+
+    d = docx.Document()
+    d.add_heading("Quote: the kitchen after the water damage", 0)
+    d.add_paragraph(
+        "Removing the swollen base units and the worktop, drying the wall behind them, "
+        "and fitting three new units with a worktop of oiled oak."
+    )
+    d.add_paragraph(
+        "The units are made to measure. The worktop comes with a warranty of ten years "
+        "against warping; the fittings are guaranteed for two."
+    )
+    d.add_paragraph("Work begins on 2 November and takes eight working days. Total: 4,280.00.")
+    quote = path("Household", "Kitchen repair quote.docx")
+    d.save(quote)
+    aged(quote, 52)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Appliances"
+    ws.append(["Appliance", "Bought", "Price", "Warranty until", "Papers"])
+    for row in [
+        ("Dishwasher FD 60 Quiet", "2026-11-09", 649.00, "2031-11-08", "Household"),
+        ("Washing machine", "2024-02-17", 520.00, "2027-02-16", "Household/Scans"),
+        ("Oven", "2021-06-01", 780.00, "2023-05-31", "expired"),
+        ("Fridge", "2023-09-12", 899.00, "2028-09-11", "Household/Scans"),
+        ("Coffee machine", "2025-12-24", 310.00, "2027-12-23", "in the box"),
+    ]:
+        ws.append(row)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+    appliances = path("Household", "Appliances.xlsx")
+    wb.save(appliances)
+    aged(appliances, 31)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Meters"
+    ws.append(["Date", "Electricity", "Gas", "Water"])
+    for row in [("2026-09-30", 48211, 9120, 1304), ("2026-10-31", 48530, 9288, 1311),
+                ("2026-11-30", 48902, 9571, 1319)]:
+        ws.append(row)
+    meters = path("Household", "Meter readings.xlsx")
+    wb.save(meters)
+    aged(meters, 12)
+
+    pdf(("Car", "Service booklet.pdf"), "Service booklet", [
+        "Estate car, first registered in March 2022. The warranty of the manufacturer "
+        "stays valid only if every service is done on time by an authorised garage.",
+        [["Service", "Date", "Mileage"], ["First", "14 March 2023", "14,800"],
+         ["Second", "20 March 2024", "31,200"], ["Third", "11 March 2025", "46,950"],
+         ["Fourth", "17 March 2026", "61,300"]],
+        "Next service: March 2027, or at 76,000 miles, whichever comes first.",
+    ], 270)
+
+    pdf(("Car", "Insurance policy.pdf"), "Motor insurance", [
+        "Harbour Insurance, policy 55-0193. Comprehensive cover for one estate car, two "
+        "named drivers, with a courtesy car while a repair is done.",
+        "The policy renews on 1 April. The excess is 250.00 for each claim.",
+    ], 250)
+
+    d = docx.Document()
+    d.add_heading("Parents' evening, autumn term", 0)
+    for line in [
+        "Maths: confident with fractions, should show the steps of a calculation.",
+        "English: reads widely; the book review was among the best of the class.",
+        "Science: the project on the water cycle is due before the holidays.",
+    ]:
+        d.add_paragraph(line, style="List Bullet")
+    evening = path("School", "Parents evening.docx")
+    d.save(evening)
+    aged(evening, 24)
+
+    write(("Household", "Plumber.txt"), """Tom Reyes, 07700 900118
+Came on 21 October: found the leak under the sink, replaced the valve.
+Said the old dishwasher hose was the cause; a new machine is the safer choice.
+""", 55)
+
+    write(("Shared", "Christmas list.md"), """# Christmas
+
+- Grandma: the photo book of the summer
+- Jonas: walking boots, size 44
+- Mei: the board game with the trains
+- Everyone: a weekend by the sea in February
+""", 4)
+
+    # A letter that was scanned: a PDF that is one picture.
+    page = Image.new("RGB", (1654, 2339), (250, 249, 245))
+    draw = ImageDraw.Draw(page)
+    draw.text((180, 200), "Fjord Appliances", font=bold, fill=(25, 25, 30))
+    draw.text((180, 270), "21 Mill Lane, Bristol", font=serif, fill=(25, 25, 30))
+    letter = [
+        "24 November 2026",
+        "",
+        "Dear Ms Lindqvist,",
+        "",
+        "thank you for registering your dishwasher with us.",
+        "As a registered customer you have one more year:",
+        "the warranty of your machine now ends on",
+        "8 November 2032.",
+        "",
+        "Nothing else changes. Should the machine need a",
+        "repair, call us with the serial number at hand.",
+        "",
+        "Yours sincerely,",
+        "",
+        "H. Marchetti",
+        "Customer service",
+    ]
+    for number, line in enumerate(letter):
+        draw.text((180, 480 + number * 78), line, font=serif, fill=(30, 30, 35))
+    page = page.rotate(-0.6, resample=Image.BICUBIC, fillcolor=(250, 249, 245))
+    speckle(page, 900)
+    page = page.filter(ImageFilter.GaussianBlur(0.6))
+    scan = path("Household", "Scans", "scan_0052.pdf")
+    page.save(scan, "PDF", resolution=200.0)
+    aged(scan, 17)
+
+    # The label on the box of the dishwasher, photographed in the hall.
+    floor = Image.new("RGB", (1600, 1200), (172, 140, 104))
+    grain = ImageDraw.Draw(floor)
+    for y in range(0, 1200, 9):
+        shade = random.randrange(-8, 8)
+        grain.line([(0, y), (1600, y + random.randrange(-3, 3))],
+                   fill=(172 + shade, 140 + shade, 104 + shade), width=4)
+    label = Image.new("RGBA", (1040, 700), (252, 252, 250, 255))
+    draw = ImageDraw.Draw(label)
+    big, middle = font("DejaVuSans-Bold.ttf", 76), font("DejaVuSans.ttf", 44)
+    draw.rectangle([0, 0, 1039, 699], outline=(30, 30, 30), width=6)
+    draw.text((60, 50), "FJORD", font=big, fill=(20, 20, 20))
+    draw.text((60, 160), "Dishwasher FD 60 Quiet", font=middle, fill=(20, 20, 20))
+    draw.text((60, 240), "Serial number 60-2291-0471", font=middle, fill=(20, 20, 20))
+    draw.rectangle([60, 340, 980, 470], fill=(20, 20, 20))
+    draw.text((520, 405), "5 YEAR WARRANTY", font=big, fill=(252, 252, 250), anchor="mm")
+    draw.text((60, 520), "Register within 30 days", font=middle, fill=(20, 20, 20))
+    draw.text((60, 590), "to add a sixth year free of charge.", font=middle, fill=(20, 20, 20))
+    label = label.rotate(2, resample=Image.BICUBIC, expand=True)
+    floor.paste(label, (270, 230), label)
+    photo = path("Photos", "2026", "Kitchen", "IMG_3318.jpg")
+    floor.save(photo, quality=88)
+    aged(photo, 36)
+
+    # Around them: a journal of eight years, and photographs.
+    made = 0
+    for year in range(2019, 2027):
+        for number in range(60):
+            month, day = random.randrange(1, 13), random.randrange(1, 29)
+            file = path("Journal", str(year), f"{year}-{month:02}-{day:02}.md")
+            with open(file, "w") as f:
+                f.write(f"# {day} {month} {year}\n\n" + " ".join(sentence() for _ in range(5)) + "\n")
+            aged(file, 60 + (2026 - year) * 365 + random.randrange(300))
+            made += 1
+    number = 3000
+    for year, albums in ((2024, ("Summer", "Garden")), (2025, ("Coast", "Birthday")), (2026, ("Kitchen", "Hills"))):
+        for album in albums:
+            for _ in range(8):
+                number += random.randrange(1, 9)
+                sky = (random.randrange(110, 190), random.randrange(160, 215), random.randrange(215, 250))
+                land = (random.randrange(60, 130), random.randrange(110, 160), random.randrange(50, 100))
+                picture = Image.new("RGB", (800, 600), sky)
+                draw = ImageDraw.Draw(picture)
+                horizon = random.randrange(280, 420)
+                draw.polygon([(0, horizon), (random.randrange(200, 600), horizon - random.randrange(40, 160)),
+                              (800, horizon + random.randrange(-30, 30)), (800, 600), (0, 600)], fill=land)
+                draw.ellipse([600, 60, 680, 140], fill=(250, 240, 200))
+                file = path("Photos", str(year), album, f"IMG_{number}.jpg")
+                picture.filter(ImageFilter.GaussianBlur(1.2)).save(file, quality=80)
+                aged(file, 40 + (2026 - year) * 365 + random.randrange(200))
+                made += 1
+    print(f"{made} more files in the cloud drive")
+    settle(out)
+    print(out)

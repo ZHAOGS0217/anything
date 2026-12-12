@@ -3,17 +3,23 @@
 # program searching the home folder of scripts/demo/make_corpus.py, one
 # picture of its window after every key.
 #
-#   scripts/demo/linux-shots.sh <folder with anything and anything-cli> <the home folder> <folder for the pictures>
+#   scripts/demo/linux-shots.sh <folder with anything and anything-cli> <the home folder> <folder for the pictures> [<the files of a cloud drive>]
 #
 # The program runs on a screen of its own that nobody sees (Xvfb), at twice
 # the size, so that the video can go close. Needs Xvfb, openbox, xdotool
 # and ImageMagick's import, Tesseract for the scans, and PCManFM, the file
-# manager that files are dragged into at the end.
+# manager that files are dragged into.
+#
+# With the files of a cloud drive (make_corpus.py --drive), they are
+# mounted by rclone as the folder Drive of the home folder, which is what
+# a cloud drive is on Linux, and the last pictures are of files that are
+# kept online. Needs rclone and FUSE for that.
 set -u
 
 bin=$(cd "${1:?folder with the programs}" && pwd)
 home=$(cd "${2:?the home folder to search}" && pwd)
 out=${3:?where to put the pictures}
+drive=${4:+$(cd "$4" && pwd)}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 work=$(mktemp -d)
@@ -22,6 +28,15 @@ screen=:${DEMO_DISPLAY:-87}
 # The folder the files are dragged into, made only for that, and not
 # where the program searches: what arrives there would change the list.
 folder="$work/For the accountant"
+
+# The cloud drive, before anything is indexed: its files are listed with
+# the others, by name, and none of them is read.
+if [ -n "$drive" ]; then
+    mkdir -p "$home/Drive"
+    rclone mount "$drive" "$home/Drive" --read-only --daemon || exit 1
+    trap 'fusermount3 -u "$home/Drive"; rmdir "$home/Drive"' EXIT
+    sleep 1
+fi
 
 "$bin/anything-cli" --data-dir "$data" index "$home" || exit 1
 "$bin/anything-cli" --data-dir "$data" status
@@ -48,13 +63,20 @@ mkdir -p "$work/bin"
 printf '#!/bin/sh\nexit 0\n' > "$work/bin/xdg-open"
 chmod +x "$work/bin/xdg-open"
 # (With HOME set, folders in it are shown as ~/…, as for the person whose
-# home it is.)
+# home it is. What programs keep for themselves goes elsewhere: a file
+# that appears in the home folder has the list of results made again,
+# in another order once files of it were used.)
+export XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache"
 HOME=$home PATH="$work/bin:$PATH" WINIT_X11_SCALE_FACTOR=2 LIBGL_ALWAYS_SOFTWARE=1 \
     "$bin/anything" --data-dir "$data" > "$out/program.txt" 2>&1 &
 program=$!
 files=
 finish() {
     kill "$program" "$xvfb" "$manager" $files 2> /dev/null
+    if [ -n "$drive" ]; then
+        sleep 1
+        fusermount3 -u "$home/Drive" && rmdir "$home/Drive"
+    fi
     rm -rf "${work:?}"
 }
 trap finish EXIT
@@ -203,7 +225,9 @@ sleep 3
 
 # The same three dragged into a folder, in a file manager beside the
 # window. (Copied, they were used: the list would be in another order if
-# it were searched for again, so they stay selected as they are.)
+# it were searched for again, so they stay selected as they are. The
+# first of them is the first of the list in either order, and is the one
+# that is pressed on.)
 mkdir -p "$folder"
 cp "$home/Documents/Finance/Expenses March.ods" "$folder/"
 HOME=$home GDK_SCALE=2 GTK_THEME=Adwaita:dark NO_AT_BRIDGE=1 \
@@ -234,7 +258,7 @@ both() {
 }
 both 1
 # Pressed on one of them, and taken across to the folder.
-read -r x y <<< "$(row 3)"
+read -r x y <<< "$(row 1)"
 to_x=$((FX + 620)) to_y=$((FY + 560))
 echo "dragged from $x,$y to $to_x,$to_y; the file manager at $FX,$FY, ${FW}x$FH" | tee "$out/drag.txt"
 xdotool mousemove "$x" "$y"
@@ -273,5 +297,47 @@ xdotool key Return
 sleep 2
 picture recent-again
 cleared
+
+# What 0.6 added: files that a cloud drive keeps online. One of them is
+# found by its name; the setting that has them read is switched on, and
+# the others are found by what is in them.
+if [ -n "$drive" ]; then
+    # click <x> <y>: on a point of the window, counted in its own dots.
+    click() {
+        xdotool mousemove $((X + $1 * 2)) $((Y + $2 * 2)) click 1
+    }
+    picture blank-cloud
+    typed cloud warranty
+    down
+    sleep 1.5
+    picture cloud-unread
+    # "505 online, by name only" in the status bar leads to the setting.
+    click 780 697
+    sleep 1.2
+    away
+    sleep 0.4
+    picture cloud-settings
+    # Read the contents of files that cloud storage keeps online.
+    click 307 396
+    sleep 0.6
+    away
+    sleep 0.4
+    picture cloud-ticked
+    # Save. The status bar says which file is being read, and how many
+    # are left.
+    click 853 630
+    away
+    for n in $(seq 16); do
+        sleep 0.2
+        picture "cloud-reading-$n"
+    done
+    sleep 30
+    picture cloud-read
+    # A photograph among them: its text was read in the same visit.
+    down
+    sleep 2
+    picture cloud-photo
+    cleared
+fi
 picture end
 ls "$out" | wc -l
