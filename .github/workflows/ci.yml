@@ -121,6 +121,9 @@ jobs:
           # file table of a drive takes: there, the tests that do so must
           # not skip themselves.
           ANYTHING_REQUIRE_FILE_TABLE: ${{ runner.os == 'Windows' && '1' || '' }}
+          # The test that is a cloud provider registers a folder with the
+          # cloud files filter of Windows, which the Windows machines have.
+          ANYTHING_REQUIRE_CLOUD_FILES: ${{ runner.os == 'Windows' && '1' || '' }}
           # Asking for the newest version goes over the network and is
           # believed by the certificates that the system trusts, which only
           # a real system can show to work.
@@ -302,7 +305,24 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew install minisign
+          # Homebrew has no built packages for a Mac with an Intel processor
+          # any more: there it would first build a newer cmake from its
+          # source, which takes half an hour, where minisign itself takes
+          # seconds with the cmake that is already here. So there minisign
+          # is built from its own source, at the commit of its version 2.0.0.
+          if [ "$(uname -m)" = x86_64 ]; then
+            pkg-config --exists libsodium || brew install libsodium
+            git init -q "$RUNNER_TEMP/minisign"
+            git -C "$RUNNER_TEMP/minisign" fetch -q --depth 1 \
+              https://github.com/jedisct1/minisign 418af7bf9fbde63300e5cf2149ac9624f9c2473e
+            git -C "$RUNNER_TEMP/minisign" checkout -q FETCH_HEAD
+            cmake -S "$RUNNER_TEMP/minisign" -B "$RUNNER_TEMP/minisign/build" -DCMAKE_BUILD_TYPE=Release
+            cmake --build "$RUNNER_TEMP/minisign/build"
+            export PATH="$RUNNER_TEMP/minisign/build:$PATH"
+          else
+            brew install minisign
+          fi
+          minisign -v
           test -d "$RUNNER_TEMP/Applications/Anything.app"
           sed -i '' 's/^version = ".*"$/version = "99.0.0"/' Cargo.toml
           cargo build --config .github/cargo-ci.toml -p anything -p anything-cli
