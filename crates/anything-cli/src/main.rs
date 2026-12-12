@@ -14,6 +14,7 @@ use anything_core::config::{path_is_within, Config, DataPaths};
 use anything_core::engine::{Engine, EngineOptions, FileTables, Recognition, Status};
 use anything_core::extract::{extract_document, ExtractError, ExtractOptions};
 use anything_core::filetypes::{content_kind_for_name, is_ocr_image_name, ContentKind};
+use anything_core::filters::{self, Filter};
 use anything_core::ntfs::FileTableUse;
 use anything_core::ocr::{self, Recognizer};
 use anything_core::query::{SearchMode, SearchOptions};
@@ -81,6 +82,13 @@ enum Command {
         #[command(subcommand)]
         action: Option<CloudAction>,
     },
+    /// List the filters that narrow a search down to a kind of file
+    /// (`search --filter NAME`, and the list next to the search box of the
+    /// window), or add, change and remove them
+    Filters {
+        #[command(subcommand)]
+        action: Option<FiltersAction>,
+    },
     /// Keep the index up to date until interrupted (Ctrl-C)
     Watch,
     /// Print the text Anything extracts from a file
@@ -123,6 +131,24 @@ enum CloudAction {
 }
 
 #[derive(Subcommand)]
+enum FiltersAction {
+    /// Add a filter, or change the one of that name
+    Add {
+        /// What the filter is called
+        name: String,
+        /// What it lets through, in the search syntax: `ext:mp4;mkv`,
+        /// `type:image size:>1mb` (see `anything-cli syntax`). Several
+        /// arguments are put together.
+        #[arg(required = true, allow_hyphen_values = true)]
+        search: Vec<String>,
+    },
+    /// Remove a filter
+    Remove { name: String },
+    /// Have the filters again that Anything comes with, and no others
+    Reset,
+}
+
+#[derive(Subcommand)]
 enum ExcludeAction {
     /// Leave folders out: nothing in them is indexed, so nothing in them
     /// is found
@@ -162,8 +188,14 @@ struct SearchArgs {
     /// as a phrase, unless it uses search syntax itself: quotes, a filter
     /// such as `ext:pdf`, `|` or `OR`, an excluded word (`-draft`, `!draft`)
     /// or a wildcard (`rep*t`, `b?dget`).
-    #[arg(required = true)]
+    #[arg(required_unless_present = "filter")]
     query: Vec<String>,
+
+    /// Only what this filter lets through: `--filter video`. Without
+    /// search terms, everything it lets through, the newest first.
+    /// `anything-cli filters` lists the filters.
+    #[arg(short = 'f', long, value_name = "NAME")]
+    filter: Option<String>,
 
     /// Match file names and paths only
     #[arg(short = 'n', long, conflicts_with = "contents")]
@@ -249,6 +281,10 @@ FILTERS
   modified:2024-03               thisweek, lastmonth, 3d, 2w, 6m, 1y,
   modified:2024-01..2024-06      a date, or a range with ..  <  >
 
+Filters that are needed again and again have names: `anything-cli filters`
+lists them, `search --filter video` uses one, and the window has them in a
+list next to the search box.
+
 Words match by prefix while you type: `repo` finds `report`. Use quotes or
 --word for exact words. Matching ignores case and accents unless
 --case-sensitive is given.
@@ -288,6 +324,7 @@ fn main() -> ExitCode {
         Command::Roots { action } => cmd_roots(paths, action),
         Command::Exclude { action } => cmd_exclude(paths, action),
         Command::Cloud { action } => cmd_cloud(paths, action),
+        Command::Filters { action } => cmd_filters(&paths, action),
         Command::Watch => cmd_watch(paths),
         Command::Extract {
             file,
@@ -941,6 +978,86 @@ impl Palette {
 }
 
 /// Write `text` with the byte `ranges` in `accent` and the rest in `base`.
+/// The names of filters, for a sentence.
+fn filter_names(filters: &[Filter]) -> String {
+    if filters.is_empty() {
+        return "none (`anything-cli filters reset` brings the standard ones back)".to_string();
+    }
+    filters
+        .iter()
+        .map(|filter| filter.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn cmd_filters(paths: &DataPaths, action: Option<FiltersAction>) -> CmdResult {
+    let file = paths.filters_file();
+    let mut all = filters::load(&file);
+    let keep = |all: &[Filter]| {
+        filters::save(&file, all).map_err(|e| format!("cannot write {}: {e}", file.display()))
+    };
+    match action {
+        None => {
+            if all.is_empty() {
+                println!("There are no filters. `anything-cli filters reset` brings the standard ones back.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let width = all
+                .iter()
+                .map(|filter| filter.name.chars().count())
+                .max()
+                .unwrap_or(0);
+            for filter in &all {
+                let pad = width - filter.name.chars().count();
+                println!("{}{}  {}", filter.name, " ".repeat(pad), filter.search);
+                for problem in filter.problems() {
+                    eprintln!("warning: {}: {problem}", filter.name);
+                }
+            }
+        }
+        Some(FiltersAction::Add { name, search }) => {
+            let filter = Filter::new(name.trim(), search.join(" ").trim());
+            if filter.name.is_empty() {
+                return Err("a filter needs a name".into());
+            }
+            for problem in filter.problems() {
+                eprintln!("warning: {problem}");
+            }
+            let known = filters::find(&all, &filter.name).map(|known| known.name.clone());
+            match known {
+                Some(known) => {
+                    // The name stays as it was written first.
+                    let at = all.iter().position(|other| other.name == known).unwrap();
+                    all[at].search = filter.search.clone();
+                    keep(&all)?;
+                    println!("Changed: {known}  {}", filter.search);
+                }
+                None => {
+                    all.push(filter.clone());
+                    keep(&all)?;
+                    println!("Added: {}  {}", filter.name, filter.search);
+                }
+            }
+        }
+        Some(FiltersAction::Remove { name }) => {
+            let Some(known) = filters::find(&all, &name).map(|known| known.name.clone()) else {
+                return Err(format!(
+                    "there is no filter \"{name}\"; the filters are: {}",
+                    filter_names(&all)
+                ));
+            };
+            all.retain(|filter| filter.name != known);
+            keep(&all)?;
+            println!("Removed: {known}");
+        }
+        Some(FiltersAction::Reset) => {
+            keep(&filters::standard())?;
+            println!("The filters are the standard ones again.");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn write_marked(
     out: &mut dyn Write,
     text: &str,
@@ -1008,6 +1125,21 @@ fn modified_text(info: &EntryInfo) -> String {
 }
 
 fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
+    let filter = match &args.filter {
+        None => String::new(),
+        Some(name) => {
+            let all = filters::load(&paths.filters_file());
+            match filters::find(&all, name) {
+                Some(filter) => filter.search.clone(),
+                None => {
+                    return Err(format!(
+                        "there is no filter \"{name}\"; the filters are: {}",
+                        filter_names(&all)
+                    ))
+                }
+            }
+        }
+    };
     let engine = open(paths, true, false)?;
     if engine.config().roots.is_empty() && engine.status().entries == 0 {
         return Err("nothing is indexed yet; run `anything-cli index <folder>` first".into());
@@ -1033,18 +1165,27 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
     } else {
         build_query(&args.query)
     };
+    let sort = match args.sort {
+        SortArg::Relevance => SortKey::Relevance,
+        SortArg::Name => SortKey::Name,
+        SortArg::Path => SortKey::Path,
+        SortArg::Size => SortKey::Size,
+        SortArg::Modified => SortKey::Modified,
+        SortArg::Type => SortKey::Type,
+    };
+    // With nothing to search for, no result matches better than another:
+    // the newest first, as in the window.
+    let (sort, reverse) = if text.trim().is_empty() && sort == SortKey::Relevance {
+        (SortKey::Modified, !args.reverse)
+    } else {
+        (sort, args.reverse)
+    };
     let request = SearchRequest {
         text,
+        filter,
         options,
-        sort: match args.sort {
-            SortArg::Relevance => SortKey::Relevance,
-            SortArg::Name => SortKey::Name,
-            SortArg::Path => SortKey::Path,
-            SortArg::Size => SortKey::Size,
-            SortArg::Modified => SortKey::Modified,
-            SortArg::Type => SortKey::Type,
-        },
-        reverse: args.reverse,
+        sort,
+        reverse,
     };
     let cancel = AtomicBool::new(false);
     let results = engine

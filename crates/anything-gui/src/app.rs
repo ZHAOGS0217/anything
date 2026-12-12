@@ -5,6 +5,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anything_core::engine::{Engine, Status, WatchStatus};
+use anything_core::filters::{self, Filter};
 use anything_core::fuzzy::Correction;
 use anything_core::ocr;
 use anything_core::query::{SearchMode, SearchOptions};
@@ -47,6 +48,9 @@ pub struct UiState {
     pub favor_used: bool,
     /// Remember what was searched for, to offer it again.
     pub remember_searches: bool,
+    /// The name of the filter that narrows searches down (see
+    /// `anything_core::filters`); empty: none does.
+    pub filter: String,
 }
 
 impl Default for UiState {
@@ -62,6 +66,7 @@ impl Default for UiState {
             preview_pages: true,
             favor_used: true,
             remember_searches: true,
+            filter: String::new(),
         }
     }
 }
@@ -297,6 +302,8 @@ pub struct AnythingApp {
     /// search box.
     searches: Searches,
     recall: recall::List,
+    /// The filters to choose from next to the search box.
+    filters: Vec<Filter>,
     /// Where the search box is on screen.
     search_box: Option<egui::Rect>,
     /// When the search was last changed, and whether it has been
@@ -327,6 +334,10 @@ pub struct AnythingApp {
 }
 
 const SEARCH_BOX: &str = "anything-search-box";
+/// What the list of filters says while no filter is on.
+const NO_FILTER: &str = "Everything";
+/// So many letters of what a filter lets through are shown in the list.
+const FILTER_SHOWN: usize = 30;
 /// Minimum time between automatic refreshes of the results while the index
 /// is changing.
 const REFRESH_INTERVAL: Duration = Duration::from_millis(900);
@@ -350,11 +361,17 @@ impl AnythingApp {
             }
         }
         theme::install(ctx);
-        let state: UiState = cc
+        let mut state: UiState = cc
             .storage
             .and_then(|storage| eframe::get_value(storage, eframe::APP_KEY))
             .unwrap_or_default();
         state.theme.apply(ctx);
+        let filters = filters::load(&engine.paths().filters_file());
+        // A search that was handed over is a search of everything; so is
+        // one under a filter that is no more.
+        if query.is_some() || filters::find(&filters, &state.filter).is_none() {
+            state.filter.clear();
+        }
 
         let stop_reloader = Arc::new(AtomicBool::new(false));
         if engine.is_read_only() {
@@ -389,6 +406,7 @@ impl AnythingApp {
             dragged: Vec::new(),
             searches: Searches::load(&engine.paths().config_file.with_file_name("searches.json")),
             recall: recall::List::default(),
+            filters,
             search_box: None,
             query_changed: Instant::now(),
             query_noted: false,
@@ -455,7 +473,9 @@ impl AnythingApp {
         self.select_all = true;
         match query {
             Some(query) => {
+                // Handed over from outside: a search of everything.
                 self.query = query;
+                self.state.filter.clear();
                 self.submit_search(false);
             }
             // The index moved on while nobody was looking.
@@ -553,6 +573,10 @@ impl AnythingApp {
         };
         SearchRequest {
             text: self.query.clone(),
+            filter: self
+                .filter()
+                .map(|filter| filter.search.clone())
+                .unwrap_or_default(),
             options: SearchOptions {
                 mode: self.state.search_mode(),
                 match_case: self.state.match_case,
@@ -563,6 +587,25 @@ impl AnythingApp {
             },
             sort,
             reverse,
+        }
+    }
+
+    /// The filter that narrows searches down, if one does.
+    fn filter(&self) -> Option<&Filter> {
+        filters::find(&self.filters, &self.state.filter)
+    }
+
+    /// These are the filters from now on.
+    fn set_filters(&mut self, filters: Vec<Filter>) {
+        let before = self.request();
+        self.filters = filters;
+        // By its name as it is written now; none, if it is gone.
+        self.state.filter = self
+            .filter()
+            .map(|filter| filter.name.clone())
+            .unwrap_or_default();
+        if self.request() != before {
+            self.submit_search(false);
         }
     }
 
@@ -590,6 +633,10 @@ impl AnythingApp {
             match_case: self.state.match_case,
             whole_word: self.state.whole_word,
             regex: self.state.regex,
+            filter: self
+                .filter()
+                .map(|filter| filter.name.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -634,6 +681,10 @@ impl AnythingApp {
         self.state.match_case = search.match_case;
         self.state.whole_word = search.whole_word;
         self.state.regex = search.regex;
+        // A filter that is no more narrows nothing down.
+        self.state.filter = filters::find(&self.filters, &search.filter)
+            .map(|filter| filter.name.clone())
+            .unwrap_or_default();
         self.focus_search = true;
         self.submit_search(false);
         // Asked for by name: no need to wait and see whether it is meant.
@@ -1374,6 +1425,7 @@ impl AnythingApp {
                         .changed();
                 }
                 ui.separator();
+                changed |= self.filter_list(ui, palette);
                 if !self.query.is_empty()
                     && icons::symbol_button(ui, Symbol::Close, side - 4.0, false)
                         .on_hover_text("Clear (Esc)")
@@ -1451,9 +1503,120 @@ impl AnythingApp {
             });
         });
         ui.add_space(8.0);
-        let _ = palette;
         if changed {
             self.submit_search(false);
+        }
+    }
+
+    /// The list of filters next to the search box. Returns whether another
+    /// filter was chosen.
+    fn filter_list(&mut self, ui: &mut Ui, palette: &Palette) -> bool {
+        let chosen = self.filter().map(|filter| filter.name.clone());
+        let mut choose: Option<String> = None;
+        let mut edit = false;
+        // A filter that is on is easy to forget: the list then looks like
+        // the other buttons that are on.
+        let usual = ui.visuals().clone();
+        let selected = match &chosen {
+            Some(name) => {
+                let on = usual.selection;
+                let widgets = &mut ui.visuals_mut().widgets;
+                for state in [
+                    &mut widgets.inactive,
+                    &mut widgets.hovered,
+                    &mut widgets.active,
+                    &mut widgets.open,
+                ] {
+                    state.weak_bg_fill = on.bg_fill;
+                    state.fg_stroke.color = on.stroke.color;
+                }
+                RichText::new(name).color(on.stroke.color)
+            }
+            None => RichText::new(NO_FILTER),
+        };
+        let dim = egui::TextFormat {
+            font_id: FontId::monospace(11.5),
+            color: palette.dim,
+            valign: Align::Center,
+            ..Default::default()
+        };
+        let response = egui::ComboBox::from_id_salt("filter")
+            .selected_text(selected)
+            .width(104.0)
+            .height(420.0)
+            .show_ui(ui, |ui| {
+                // The list itself looks as lists do.
+                *ui.visuals_mut() = usual.clone();
+                ui.set_min_width(190.0);
+                if ui
+                    .selectable_label(chosen.is_none(), NO_FILTER)
+                    .on_hover_text("Search all files and folders")
+                    .clicked()
+                {
+                    choose = Some(String::new());
+                }
+                if !self.filters.is_empty() {
+                    ui.separator();
+                }
+                for filter in &self.filters {
+                    let on = chosen.as_deref() == Some(filter.name.as_str());
+                    // The name, and in small letters what it lets through.
+                    let mut line = egui::text::LayoutJob::default();
+                    line.append(
+                        &filter.name,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::TextStyle::Button.resolve(ui.style()),
+                            color: if on {
+                                usual.selection.stroke.color
+                            } else {
+                                usual.widgets.inactive.text_color()
+                            },
+                            valign: Align::Center,
+                            ..Default::default()
+                        },
+                    );
+                    let mut search: String = filter.search.chars().take(FILTER_SHOWN).collect();
+                    if search.len() < filter.search.len() {
+                        search.push('\u{2026}');
+                    }
+                    line.append(&search, 12.0, dim.clone());
+                    if ui.selectable_label(on, line).clicked() {
+                        choose = Some(filter.name.clone());
+                    }
+                }
+                ui.separator();
+                if ui
+                    .selectable_label(false, "Edit filters\u{2026}")
+                    .on_hover_text("Change these filters, or add your own")
+                    .clicked()
+                {
+                    edit = true;
+                }
+            })
+            .response;
+        *ui.visuals_mut() = usual;
+        response.on_hover_text(match self.filter() {
+            Some(filter) => format!(
+                "The filter \u{201C}{}\u{201D} is on: {}",
+                filter.name, filter.search
+            ),
+            None => "Narrow the search down to a kind of file".to_string(),
+        });
+        if edit {
+            self.settings.open_filters(&self.engine, &self.desktop);
+        }
+        match choose {
+            Some(name) if name != self.state.filter => {
+                self.state.filter = name;
+                self.focus_search = true;
+                true
+            }
+            Some(_) => {
+                self.focus_search = true;
+                false
+            }
+            None => false,
         }
     }
 
@@ -1900,7 +2063,8 @@ impl AnythingApp {
     fn empty_state(&mut self, ui: &mut Ui, set: &ResultSet, palette: &Palette) {
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.28).max(10.0));
-            if set.request.text.trim().is_empty() {
+            let filtered = !set.request.filter.trim().is_empty();
+            if set.request.text.trim().is_empty() && !filtered {
                 if self.status.busy {
                     ui.spinner();
                     ui.add_space(6.0);
@@ -1921,6 +2085,40 @@ impl AnythingApp {
             ui.label(RichText::new("No results").size(18.0).strong());
             ui.add_space(4.0);
             let mut hints: Vec<&str> = Vec::new();
+            let mut everything = false;
+            if filtered {
+                // The likeliest reason by far, and one click away.
+                let name = self.filter().map(|filter| filter.name.clone());
+                ui.horizontal(|ui| {
+                    // Centred as the lines around it are.
+                    let text = match &name {
+                        Some(name) => format!("The filter \u{201C}{name}\u{201D} is on."),
+                        None => "A filter is on.".to_string(),
+                    };
+                    let button = "Search everything";
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let width = |text: &str| {
+                        ui.painter()
+                            .layout_no_wrap(text.to_string(), font.clone(), palette.dim)
+                            .size()
+                            .x
+                    };
+                    let whole = width(&text)
+                        + width(button)
+                        + ui.spacing().item_spacing.x
+                        + 2.0 * ui.spacing().button_padding.x;
+                    ui.add_space(((ui.available_width() - whole) / 2.0).max(0.0));
+                    ui.label(RichText::new(text).color(palette.dim));
+                    everything = ui.button(button).clicked();
+                });
+                ui.add_space(4.0);
+            }
+            if everything {
+                self.state.filter.clear();
+                self.focus_search = true;
+                self.submit_search(false);
+                return;
+            }
             if self.status.busy {
                 let on_the_side =
                     self.status.scanning.is_none() && self.status.content_pending == 0;
@@ -1942,7 +2140,7 @@ impl AnythingApp {
             if self.state.whole_word || self.state.match_case || self.state.regex {
                 hints.push("Match case, whole words or regular expression is switched on.");
             }
-            if hints.is_empty() {
+            if hints.is_empty() && !filtered {
                 hints.push("Try fewer or shorter words.");
             }
             for hint in hints {
@@ -2393,6 +2591,9 @@ impl eframe::App for AnythingApp {
                 self.forget_uses();
             }
             self.toast("Settings saved", false);
+        }
+        if let Some(filters) = self.settings.take_filters() {
+            self.set_filters(filters);
         }
         if self.settings.take_forget_searches() {
             self.searches.forget_recent();

@@ -10,6 +10,7 @@ pub mod content;
 pub mod engine;
 pub mod extract;
 pub mod filetypes;
+pub mod filters;
 pub mod fuzzy;
 pub mod indexdir;
 pub mod logging;

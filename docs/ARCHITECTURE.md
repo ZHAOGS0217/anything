@@ -80,6 +80,24 @@ The number of groups split this way is capped.
 A wildcard pattern matches a whole word (in a name or in the text), a whole
 file name, or a file name without its extension — never a part of a word.
 
+### Filters (`filters.rs`)
+
+A filter is a name and a piece of the search language (`ext:mp4;mkv`,
+`type:image size:>1mb`). A request carries the filter's text beside what
+was typed (`SearchRequest::filter`); `search.rs` parses the two apart and
+joins the groups, so that a result has to match both. They are parsed
+apart for two reasons: a filter is written in the search language also
+while the search box holds one regular expression, and only what was
+typed is looked at for misspelt words — a filter's words are somebody's
+considered words, and a correction is told in terms of what was typed.
+
+The list is the user's and not about the index, so it is not in
+`config.json`, which only the owner of the index may write: it is
+`filters.json` next to the settings, read by the window and by the
+command line alike. The standard list is kept by there being no file, so
+that it can change with a later version for everybody who never changed
+it.
+
 ### What was opened (`usage.rs`)
 
 The window tells the engine which results the user opened, showed in their
@@ -593,7 +611,11 @@ The window is an immediate-mode egui application.
   counts as one is decided in `app.rs` (something was done with a result,
   or it stood for a while with results) and what is kept of the typing
   that led to it in `Searches::remember`.
-- `settings.rs` — the settings dialog and the first-run screen.
+- `settings.rs` — the settings dialog and the first-run screen. The
+  filters page changes a copy of the list; **Save** writes it and hands
+  it to the window, which holds the name of the filter that is on
+  (`UiState::filter`) and looks the filter up for every search, so that a
+  filter that was renamed or removed narrows nothing down.
 - `workers.rs` — two tiny primitives: `Latest` (a worker that only ever runs
   the newest job; used for searches and previews, so typing never waits for
   an outdated search) and `Stack` (a last-in-first-out pool; used for

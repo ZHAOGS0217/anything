@@ -631,6 +631,89 @@ fn reading_online_files_is_turned_on_and_off() {
 }
 
 #[test]
+fn filters_narrow_a_search_down() {
+    let sandbox = Sandbox::new();
+    sandbox.index();
+    let file = sandbox.data.join("filters.json");
+
+    // The filters the program comes with.
+    let list = sandbox.ok(&["filters"]);
+    for line in ["Documents  type:document", "Video      type:video"] {
+        assert!(list.contains(line), "{list}");
+    }
+    assert!(!file.exists());
+    assert_eq!(sandbox.names(&["marmalade"]).len(), 4);
+    assert_eq!(
+        sandbox.names(&["marmalade", "--filter", "documents"]),
+        ["sample.doc", "sample.docx", "sample.odt", "sample.pdf"]
+    );
+    assert_eq!(
+        sandbox.names(&["marmalade", "--filter", "Video"]),
+        Vec::<String>::new()
+    );
+
+    // One of one's own, by any case of its name; without words, all that
+    // it lets through.
+    let added = sandbox.ok(&["filters", "add", "Word", "ext:doc;docx"]);
+    assert!(added.contains("Added: Word  ext:doc;docx"), "{added}");
+    assert!(file.exists());
+    assert_eq!(
+        sandbox.names(&["-f", "word", "marmalade"]),
+        ["sample.doc", "sample.docx"]
+    );
+    assert_eq!(
+        sandbox.names(&["--filter", "WORD"]),
+        ["sample.doc", "sample.docx"]
+    );
+    // More than one word of the search syntax, as one argument or as
+    // several.
+    sandbox.ok(&["filters", "add", "Old Word", "ext:doc;docx", "-ext:docx"]);
+    assert_eq!(sandbox.names(&["--filter", "old word"]), ["sample.doc"]);
+    let list = sandbox.ok(&["filters"]);
+    assert!(list.contains("Old Word   ext:doc;docx -ext:docx"), "{list}");
+
+    // Adding it again changes it, and keeps its name as it was written.
+    let changed = sandbox.ok(&["filters", "add", "word", "ext:docx"]);
+    assert!(changed.contains("Changed: Word  ext:docx"), "{changed}");
+    assert_eq!(sandbox.names(&["--filter", "Word"]), ["sample.docx"]);
+
+    // What a filter cannot mean is said, when it is added and when it is
+    // searched under.
+    let odd = sandbox.run(&["filters", "add", "Ships", "type:spaceship"]);
+    assert!(odd.status.success());
+    let said = String::from_utf8_lossy(&odd.stderr);
+    assert!(said.contains("Unknown type"), "{said}");
+    let under = sandbox.run(&["search", "marmalade", "--filter", "ships"]);
+    assert_eq!(under.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&under.stderr);
+    assert!(said.contains("Unknown type"), "{said}");
+
+    // A filter that there is not.
+    let none = sandbox.run(&["search", "marmalade", "--filter", "films"]);
+    assert_eq!(none.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&none.stderr);
+    assert!(said.contains("there is no filter \"films\""), "{said}");
+    assert!(said.contains("Documents, Images, Audio, Video"), "{said}");
+    let none = sandbox.run(&["filters", "remove", "films"]);
+    assert_eq!(none.status.code(), Some(2));
+    // Neither words nor a filter is no search.
+    assert_eq!(sandbox.run(&["search"]).status.code(), Some(2));
+
+    let removed = sandbox.ok(&["filters", "remove", "WORD"]);
+    assert!(removed.contains("Removed: Word"), "{removed}");
+    assert!(!sandbox.ok(&["filters"]).contains("Word  ext:docx"));
+
+    // The standard ones again: they are kept by there being no file.
+    sandbox.ok(&["filters", "reset"]);
+    assert!(!file.exists());
+    let list = sandbox.ok(&["filters"]);
+    assert!(
+        !list.contains("Ships") && list.contains("Folders"),
+        "{list}"
+    );
+}
+
+#[test]
 fn helpful_errors() {
     let sandbox = Sandbox::new();
     // Nothing indexed yet.

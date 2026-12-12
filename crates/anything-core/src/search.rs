@@ -44,6 +44,11 @@ pub enum SortKey {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SearchRequest {
     pub text: String,
+    /// A filter to narrow the search down with (see [`crate::filters`]):
+    /// more of the search language, which a result has to match as well as
+    /// `text`. It is read as words and filters whatever `options.regex`
+    /// says, and its words are never taken to be misspelt.
+    pub filter: String,
     pub options: SearchOptions,
     pub sort: SortKey,
     /// Reverse the natural order of `sort` (natural: best match first for
@@ -180,15 +185,19 @@ pub fn search_favoring(
     } else {
         &[]
     };
-    let query = parse(&request.text, options, now);
+    let typed = parse(&request.text, options, now);
+    let filter = filter_query(request, now);
+    let query = narrowed(&typed, &filter);
     let mut results = run_query(table, content, request, &query, used, now, cancel)?;
     if results.hits.is_empty() {
         for rare_too in [false, true] {
+            // Only what was typed can be misspelt.
             let Some((corrected, corrections)) =
-                fuzzy::correct(&query, options, table, content, rare_too, cancel)
+                fuzzy::correct(&typed, options, table, content, rare_too, cancel)
             else {
                 continue;
             };
+            let corrected = narrowed(&corrected, &filter);
             let mut again = run_query(table, content, request, &corrected, used, now, cancel)?;
             if !again.hits.is_empty() {
                 again.corrections = corrections;
@@ -225,6 +234,7 @@ pub fn suggest(
     }
     let options = &request.options;
     let query = parse(&request.text, options, now);
+    let filter = filter_query(request, now);
     let corrections = fuzzy::doubtful(&query, options, table, content, cancel);
     if corrections.is_empty() {
         return None;
@@ -238,7 +248,7 @@ pub fn suggest(
         table,
         content,
         request,
-        &parse(&text, options, now),
+        &narrowed(&parse(&text, options, now), &filter),
         &[],
         now,
         cancel,
@@ -249,6 +259,32 @@ pub fn suggest(
         corrections,
         hits: again.hits.len(),
     })
+}
+
+/// The filter of a request, as a query of its own.
+fn filter_query(request: &SearchRequest, now: Now) -> Query {
+    if request.filter.trim().is_empty() {
+        return Query::default();
+    }
+    // A filter is written in the search language, also while what is typed
+    // is taken to be one regular expression.
+    let options = SearchOptions {
+        regex: false,
+        ..request.options
+    };
+    parse(&request.filter, &options, now)
+}
+
+/// `query`, narrowed down by `filter`: what matches both.
+fn narrowed(query: &Query, filter: &Query) -> Query {
+    let mut narrowed = query.clone();
+    narrowed.groups.extend(filter.groups.iter().cloned());
+    for warning in &filter.warnings {
+        if !narrowed.warnings.contains(warning) {
+            narrowed.warnings.push(warning.clone());
+        }
+    }
+    narrowed
 }
 
 fn run_query(
@@ -931,6 +967,81 @@ mod tests {
         );
         assert_eq!(f.find("quarterly type:text"), ["meeting.txt"]);
         assert_eq!(f.find("report folder:"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_filter_narrows_what_is_found() {
+        let f = fixture();
+        let run = |text: &str, filter: &str, options: SearchOptions| {
+            f.run(&SearchRequest {
+                text: text.into(),
+                filter: filter.into(),
+                options,
+                ..Default::default()
+            })
+        };
+        let found = |text: &str, filter: &str| {
+            let mut names = f.names_of(&run(text, filter, SearchOptions::default()));
+            names.sort();
+            names
+        };
+        // Names and contents alike, as if the filter had been typed.
+        assert_eq!(found("report", "").len(), 5);
+        assert_eq!(
+            found("report", "ext:docx"),
+            ["Report Final.docx", "report-draft.docx"]
+        );
+        assert_eq!(found("report", "type:image"), ["report.png"]);
+        assert_eq!(found("report", "ext:txt"), ["notes.txt"]);
+        assert_eq!(found("report", "folder:"), Vec::<String>::new());
+        // Without a search, the filter is the search.
+        assert_eq!(found("", "type:image"), ["IMG_0001.jpg", "report.png"]);
+        assert_eq!(found("  ", " ext:xlsx "), ["Budget.xlsx"]);
+        // A filter may be more than one word of the search language.
+        assert_eq!(
+            found("report", "ext:png | ext:xlsx"),
+            ["Budget.xlsx", "report.png"]
+        );
+        assert_eq!(found("", "type:image size:>1mb"), ["IMG_0001.jpg"]);
+        assert_eq!(found("report", "-draft ext:docx"), ["Report Final.docx"]);
+        // It is not part of a regular expression that is typed.
+        let regex = SearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            f.names_of(&run("^[Rr]eport", "ext:png", regex)),
+            ["report.png"]
+        );
+        // What it cannot mean is said, and finds nothing.
+        let results = run("report", "type:spaceship", SearchOptions::default());
+        assert!(results.hits.is_empty());
+        assert_eq!(results.warnings.len(), 1, "{:?}", results.warnings);
+    }
+
+    #[test]
+    fn a_misspelt_word_is_corrected_under_a_filter() {
+        let f = fixture();
+        let run = |text: &str, filter: &str| {
+            f.run(&SearchRequest {
+                text: text.into(),
+                filter: filter.into(),
+                ..Default::default()
+            })
+        };
+        let results = run("reprot", "ext:docx");
+        let mut names = f.names_of(&results);
+        names.sort();
+        assert_eq!(names, ["Report Final.docx", "report-draft.docx"]);
+        assert_eq!(results.corrections.len(), 1);
+        assert_eq!(results.corrections[0].typed, "reprot");
+        // The words of a filter are somebody's considered words.
+        let results = run("report", "quartely");
+        assert!(results.hits.is_empty());
+        assert!(results.corrections.is_empty());
+        let results = run("", "reprot");
+        assert!(results.hits.is_empty());
+        assert!(results.corrections.is_empty());
     }
 
     #[test]

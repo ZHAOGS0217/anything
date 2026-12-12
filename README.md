@@ -72,6 +72,9 @@ PowerPoint, OpenDocument, RTF, e-books, web pages, plain text and source code
   searched for before, and a search you need again and again can be saved.
 - **Powerful when you need it.** Phrases, wildcards, regular expressions,
   exclusions, and filters for type, extension, size and date.
+- **One click for a kind of file.** A list next to the search box narrows
+  any search down to documents, images, audio, video — or to a filter of
+  your own, such as "only `mp4` and `mkv`".
 - **Private.** Everything stays on your computer, what it remembers about
   your searches included. The one thing Anything ever asks the network is
   which version is the newest, and that can be switched off.
@@ -240,6 +243,8 @@ Words match from their beginning while you type (`repo` finds `report`), and
 matching ignores upper and lower case and accents (`resume` finds `Résumé`).
 The buttons next to the search box change that:
 
+- **Everything ▾** — narrow the search down to a kind of file; see
+  [Filters](#filters).
 - **All / Names / Contents** — where to look.
 - **Aa** — match upper and lower case exactly.
 - **“ab”** — match whole words only.
@@ -247,6 +252,46 @@ The buttons next to the search box change that:
 
 Click a column header to sort by name, folder, size or date; click again to
 reverse, and a third time to return to sorting by relevance.
+
+### Filters
+
+The list next to the search box — it says **Everything** until you choose
+from it — narrows whatever you search for down to a kind of file:
+**Documents**, **Images**, **Audio**, **Video**, **Archives** or
+**Folders**. Type `holiday`, choose **Video**, and only the videos among
+the results are left; with nothing typed, a filter lists everything it
+lets through, the newest first. **Everything** takes the filter off
+again.
+
+A filter stays on until you choose another, so while one is on the list
+is lit like the other buttons that are on, and a search that finds
+nothing under it says so and offers **Search everything**. In the list,
+each filter has what it lets through next to its name.
+
+**Filters of your own.** **Edit filters…** at the end of the list opens
+**Settings → Filters**, where each filter is a line: its name, and what
+it lets through. That is written like a search, and may be anything a
+search may be:
+
+| A filter for | lets through |
+| --- | --- |
+| videos, but only the two kinds you keep | `ext:mp4;mkv` |
+| parity and checksum files | `ext:sfv;par;par2` |
+| photos, and no icons | `type:image size:>1mb` |
+| what you worked on lately | `type:document modified:30d` |
+| one project | `path:projects/atlas` |
+
+**Add filter** adds a line, the arrows put a filter further up or down in
+the list, **Remove** takes it off, and the filters that Anything comes
+with can be changed and removed like any other — **Restore the standard
+filters** brings them back. A filter that says something the search
+language does not know (`type:spaceship`) is told so on the spot.
+
+Recent and saved searches remember the filter they were made under. On
+the command line, `anything-cli search --filter video holiday` searches
+under a filter and `anything-cli filters` lists and changes them; see
+[Command line](#command-line). The filters are kept in `filters.json`
+next to the settings (see [Where things are kept](#where-things-are-kept)).
 
 ### What you open comes first
 
@@ -338,7 +383,8 @@ Press `↑` in the search box — or `Alt+↓`, or the clock next to the box —
 for the searches you made before: the newest is marked, `↓` goes to older
 ones, and `Enter` searches for the marked one again, in the manner it was
 searched for (names or contents, upper and lower case, whole words,
-regular expression). Typing puts the list away.
+regular expression, and the [filter](#filters) that was on). Typing puts
+the list away.
 
 There is no key that says "this is my search" in a program that searches
 while you type. Anything takes a search to be one when you do something
@@ -466,7 +512,8 @@ place of `Ctrl` in this table and `Option` that of `Alt`; `⌘H`, `⌘M` and
 
 ### Settings
 
-The settings have three pages: **Folders**, **Indexing** and **General**.
+The settings have four pages: **Folders**, **Indexing**, **Filters** and
+**General**.
 
 - **Indexed folders** — add or remove folders at any time.
 - **Excluded folders** — folders inside those that are left out, with
@@ -492,6 +539,8 @@ The settings have three pages: **Folders**, **Indexing** and **General**.
   such as `node_modules` or `*.tmp` matches anywhere; a pattern with a path
   separator such as `build/output` matches that path. For one particular
   folder, the list of excluded folders is the place.
+- **Filters** — the list next to the search box, and your own in it; see
+  [Filters](#filters).
 - **Try similar words when nothing is found** — on by default; see
   [Misspelt words](#misspelt-words).
 - **Show files I open often first** — on by default; see
@@ -871,6 +920,9 @@ anything-cli search -c '"net revenue"' ext:pdf   # contents only, an exact phras
 anything-cli search -n -- '*.xlsx' -draft    # names only; `--` lets a term start with `-`
 anything-cli search budget --json            # machine-readable output
 anything-cli search budget -p | xargs -d '\n' ls -l   # paths only, for scripts
+anything-cli search --filter video holiday   # only what a filter lets through; without words, all of it
+anything-cli filters                         # list the filters
+anything-cli filters add Parity 'ext:sfv;par;par2'   # add one of your own, or change one; `filters remove`, `filters reset`
 anything-cli status                          # what is indexed
 anything-cli roots                           # list, add or remove indexed folders
 anything-cli exclude add ~/Documents/Archive # leave a folder out of the index, with everything in it
@@ -885,7 +937,7 @@ anything-cli syntax                          # the search syntax
 ```
 
 `search` exits with status 1 when nothing was found, so it can be used in
-shell conditions. Useful options: `--limit`,
+shell conditions. Useful options: `--filter`, `--limit`,
 `--sort name|path|size|modified|type`, `--reverse`, `--case-sensitive`,
 `--word`, `--regex`, `--exact` (no correction of misspelt words),
 `--max-lines`. Matches are shown with their line number, or with their page
@@ -979,11 +1031,13 @@ Next to the settings, `update.json` holds what Anything remembers about new
 versions (when it last looked, and a version you chose to skip),
 `opened.json` which files you opened from Anything and when (for
 [the order of results](#what-you-open-comes-first); at most 2,000 files),
-and `searches.json` your [recent and saved
-searches](#recent-and-saved-searches). Both can be deleted while Anything
-is not running, and neither ever leaves the computer. One of the two that
-Anything cannot make sense of is not thrown away: it is put aside under the
-same name with `.bad` at the end, and a new one begun.
+`searches.json` your [recent and saved
+searches](#recent-and-saved-searches), and `filters.json` your
+[filters](#filters), once they are not the ones Anything comes with. All
+of them can be deleted while Anything is not running, and none ever
+leaves the computer. One that Anything cannot make sense of is not thrown
+away: it is put aside under the same name with `.bad` at the end, and a
+new one begun.
 
 In the index folder, `fetched` holds the copy of the one file from [a
 cloud folder](#cloud-folders) that is being read just then, and nothing

@@ -426,6 +426,13 @@ impl DataPaths {
     pub fn usage_file(&self) -> PathBuf {
         self.config_file.with_file_name("opened.json")
     }
+
+    /// The filters, once they are not the standard ones (see
+    /// [`crate::filters`]). With the settings, like everything that is
+    /// somebody's own doing.
+    pub fn filters_file(&self) -> PathBuf {
+        self.config_file.with_file_name("filters.json")
+    }
 }
 
 /// Where the index is kept unless the user says otherwise.

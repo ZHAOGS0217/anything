@@ -1,5 +1,31 @@
 # What changed
 
+## 0.7.0
+
+- **Filters.** A list next to the search box narrows whatever is searched
+  for down to a kind of file with one click: **Documents**, **Images**,
+  **Audio**, **Video**, **Archives**, **Folders** — or **Everything**
+  again. With nothing typed, a filter lists all it lets through, the
+  newest first.
+  - **Your own.** **Edit filters…** at the end of the list, or **Settings
+    → Filters**: add a filter, change one of those that came with the
+    program, put them in another order, remove one. A filter is a name
+    and what it lets through, written like a search and free to be
+    anything a search may be: `ext:mp4;mkv` for a video filter with less
+    in it, `ext:sfv;par;par2` for parity files, `type:image size:>1mb`.
+    What a filter cannot mean is said while it is typed.
+  - While a filter is on, the list is lit like the other buttons that
+    are on; a search that finds nothing under it says so and offers
+    **Search everything**; and a search handed over from outside
+    (`anything some words`) is one of everything.
+  - Recent and saved searches remember the filter they were made under.
+  - On the command line: `anything-cli search --filter video holiday`
+    (`-f`), `anything-cli search --filter images` for all of them,
+    `anything-cli filters` to list them, and `filters add NAME SEARCH`,
+    `filters remove NAME`, `filters reset`.
+  - The filters are kept in `filters.json` next to the settings, once
+    they are not the standard ones any more.
+
 ## 0.6.0
 
 - **Cloud folders.** Files that OneDrive, Google Drive, iCloud Drive,

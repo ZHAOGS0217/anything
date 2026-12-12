@@ -2,8 +2,8 @@
 //! by itself, and the saved ones, which the user asked it to keep.
 //!
 //! A search is its text and how it was meant (names or contents, case,
-//! whole words, regular expression), so that coming back to it finds what
-//! it found.
+//! whole words, regular expression, and the filter that narrowed it down),
+//! so that coming back to it finds what it found.
 //!
 //! The program searches while the user types, so nobody ever says "this is
 //! my search". It is taken to be one when something is done with a result
@@ -39,6 +39,10 @@ pub struct Search {
     pub whole_word: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub regex: bool,
+    /// The name of the filter that narrowed it down (see
+    /// `anything_core::filters`); empty: none did.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub filter: String,
 }
 
 fn is_zero(value: &u8) -> bool {
@@ -52,8 +56,11 @@ fn is_false(value: &bool) -> bool {
 impl Search {
     /// How the search was meant, where that is not the usual way: what the
     /// buttons next to the search box say.
-    pub fn manner(&self) -> Vec<&'static str> {
+    pub fn manner(&self) -> Vec<&str> {
         let mut out = Vec::new();
+        if !self.filter.is_empty() {
+            out.push(self.filter.as_str());
+        }
         match self.mode {
             1 => out.push("Names"),
             2 => out.push("Contents"),
@@ -75,7 +82,8 @@ impl Search {
     /// `other` are stations of the same typing.
     fn leads_to(&self, other: &Search) -> bool {
         let same_manner = (self.mode, self.match_case, self.whole_word, self.regex)
-            == (other.mode, other.match_case, other.whole_word, other.regex);
+            == (other.mode, other.match_case, other.whole_word, other.regex)
+            && self.filter == other.filter;
         same_manner && (other.text.starts_with(&self.text) || self.text.starts_with(&other.text))
     }
 }
@@ -764,6 +772,17 @@ mod tests {
         );
         assert_eq!(searches.recent().len(), 5);
         assert_eq!(searches.recent()[0].manner(), ["Names"]);
+        // …nor under another filter.
+        searches.remember(
+            Search {
+                mode: 1,
+                filter: "Video".into(),
+                ..search("holidays 2024")
+            },
+            false,
+        );
+        assert_eq!(searches.recent().len(), 6);
+        assert_eq!(searches.recent()[0].manner(), ["Video", "Names"]);
     }
 
     #[test]
@@ -846,6 +865,7 @@ mod tests {
                 whole_word: true,
                 regex: true,
                 text: r"IMG_\d+".into(),
+                filter: "Images".into(),
             },
             true,
         );
@@ -860,8 +880,9 @@ mod tests {
         assert_eq!(texts(again.recent()), [r"IMG_\d+", "budget"]);
         assert_eq!(
             again.recent()[0].manner(),
-            ["Contents", "Aa", "\u{201C}ab\u{201D}", ".*"]
+            ["Images", "Contents", "Aa", "\u{201C}ab\u{201D}", ".*"]
         );
+        assert_eq!(again.recent()[0].filter, "Images");
         assert!(again.recent()[1].manner().is_empty());
         // The usual manner is not written out.
         let text = std::fs::read_to_string(&file).unwrap();
