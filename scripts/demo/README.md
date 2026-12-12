@@ -4,40 +4,53 @@
 full size, are made by what is in this folder. Nothing in the video is
 drawn by hand: the pictures of the program are of the real program,
 searching a home folder that is made for the purpose, and the times it
-shows are the times it took. The one exception is the pointer that drags
-files out of the window, and the line it carries: on a screen that
-nobody sits at there is no pointer to photograph. The drag itself is
-real; the files arrive in the folder of the file manager beside the
-window, which is photographed before and after.
+shows are the times it took. The one exception is the pointer, which
+drags files out of the window, with the line it carries, and clicks in
+the settings: on a screen that nobody sits at there is no pointer to
+photograph. The drag itself is real; the files arrive in the folder of
+the file manager beside the window, which is photographed before and
+after. So are the clicks: the pictures before and after each are of
+what it did.
 
 ## To make it again
 
 1. **A home folder to search.** A few dozen documents written for the video
    (budgets, a project, a journey, a scanned letter, a photographed
    receipt) among forty thousand files of the kind a home folder fills up
-   with.
+   with. And, in a folder of its own, what a family keeps in a cloud
+   drive: five hundred files, among them the papers of a dishwasher.
 
    ```sh
-   python3 scripts/demo/make_corpus.py /home/demo
+   python3 scripts/demo/make_corpus.py /home/demo --drive /home/demo-drive
    ```
 
    Needs `python-docx`, `python-pptx`, `openpyxl`, `reportlab` and `Pillow`,
    and LibreOffice for the older and the OpenDocument formats.
 
 2. **The pictures on Linux.** The program runs on a screen of its own
-   (Xvfb), is typed into, and photographed after every key. At the end
-   three results are dragged into a folder of PCManFM, a file manager,
-   beside the window.
+   (Xvfb), is typed into, and photographed after every key. Three
+   results are dragged into a folder of PCManFM, a file manager, beside
+   the window.
 
    ```sh
    cargo build --release -p anything -p anything-cli
-   scripts/demo/linux-shots.sh target/release /home/demo pictures/linux
+   scripts/demo/linux-shots.sh target/release /home/demo pictures/linux /home/demo-drive
    ```
 
    Needs `Xvfb`, Openbox, `xdotool`, ImageMagick, Tesseract and PCManFM.
-   The time of the first search is said again in large letters in the
-   video (`callout` in `video/video.html`): it has to be the time that
-   the picture `budget-6` shows.
+   The time of the first search and the number of files are said again
+   in large letters in the video (`callout` in `video/video.html`, and
+   the words below it): they have to be what the picture `budget-6`
+   shows.
+
+   The last argument is the cloud drive. `rclone mount` makes it the
+   folder `Drive` of the home folder for as long as the pictures are
+   taken — a mount is what a cloud drive is on Linux, and its files
+   count as kept online — so this needs `rclone` and FUSE (`fusermount3`)
+   as well. The files of the drive are listed with the others from the
+   start; in the last scene the setting that has them read is switched
+   on, by clicks in the window. Without the argument that scene is left
+   out, and the video is made without it.
 
 3. **The pictures on a Mac.** `scripts/demo/mac-shots.sh` does the same on
    a Mac. The CI workflow runs it on GitHub's Macs when it is started by
@@ -70,4 +83,5 @@ What the video says and when is at the top of the script in
 where the camera looks (`camera`), the words below (`captions`), the
 frames around things (`marks`) and the keys that are pressed
 (`presses`). The scenes from `S.rank` to `S.recent` show what version
-0.4 added. The icon in it is read from `assets/logo.svg`.
+0.4 added, and `S.cloud` what version 0.6 did. The icon in it is read
+from `assets/logo.svg`.

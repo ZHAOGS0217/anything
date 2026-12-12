@@ -203,7 +203,7 @@
   <div class="layer" id="words">
     <div id="chips"></div>
     <div id="newbadge">New in 0.4</div>
-    <div id="callout"><b>0.5 ms</b><span>to search 41,223 files</span></div>
+    <div id="callout"><b>0.4 ms</b><span>to search 41,753 files</span></div>
     <div class="key" id="key"></div>
     <div id="caption"><h1></h1><p></p></div>
     <div id="brand"></div>
@@ -358,12 +358,15 @@ const current = (list, t) => {
 
 // ---------------------------------------------------------- what happens
 // The times of the scenes: what every version could do, what 0.4 added
-// (rank to recent), and the Mac.
+// (rank to recent), what 0.6 added (cloud, where there are pictures of
+// it), and the Mac.
 const S = { instant: 4.1, page: 12.6, scans: 20.2, mistakes: 27.6, power: 31.6, rank: 37.6 };
 S.several = S.rank + 6.2;
 S.drag = S.several + 6.4;
 S.recent = S.drag + 7.6;
-S.mac = S.recent + 7.1;
+S.cloud = S.recent + 7.1;
+const hasCloud = "cloud-read" in film.linux;
+S.mac = S.cloud + (hasCloud ? 19.0 : 0);
 // On the Mac: the search, then the menu bar and the Dock where there are
 // pictures of them, then the dark appearance.
 const macReel = [[0, "light-start"]];
@@ -426,6 +429,21 @@ const up = H + 0.45, downs = [H + 1.9, H + 2.1, H + 2.3, H + 2.5], star = H + 3.
 reel.push([up + 0.05, "recent"], [downs[3] + 0.05, "recent-chosen"], [star + 0.05, "recent-saved"],
   [again + 0.05, "recent-again"]);
 
+// New in 0.6. A file that a cloud drive keeps online is found by its
+// name; a click on what the status bar says of such files leads to the
+// setting that has them read; they are read, and found by what is in them.
+const C = S.cloud;
+const noted = C + 4.6, ticked = noted + 1.5, saved = ticked + 1.7;
+let cloudTyped = C, cloudRead = C, photo = C;
+if (hasCloud) {
+  reel.push([C - 0.3, blank("cloud")]);
+  cloudTyped = typed(reel, film.linux, "cloud", C + 0.4, 0.09);
+  reel.push([cloudTyped + 0.35, "cloud-unread"], [noted + 0.08, "cloud-settings"], [ticked + 0.05, "cloud-ticked"]);
+  cloudRead = typed(reel, film.linux, "cloud-reading", saved + 0.08, 0.2) + 0.35;
+  photo = cloudRead + 3.4;
+  reel.push([cloudRead, "cloud-read"], [photo + 0.05, "cloud-photo"]);
+}
+
 // The camera: which point of the window (x, y, counted from the corner of
 // its title bar) is where on the film (ax, ay), and how large (scale).
 const view = (x, y, scale, ax = 640, ay = 320) => [ax - x * scale, ay - y * scale, scale];
@@ -442,6 +460,9 @@ const COPIED = view(480, 440, 0.9, 640, 290);
 const DESK = view(930, 377, 0.6, 640, 300);
 const FOLDER = view(1549, 330, 1.3, 640, 290);
 const SEARCHES = view(330, 200, 1.3, 640, 280);
+// The right of the status bar, and the lower half of the settings.
+const STATUS = view(870, 731, 1.9, 640, 420);
+const DIALOG = view(590, 535, 1.3, 640, 300);
 const camera = [
   [0, WHOLE],
   [S.instant + 0.9, WHOLE], [S.instant + 1.8, LIST],
@@ -459,14 +480,21 @@ const camera = [
   [dropped + 0.45, DESK], [dropped + 1.3, FOLDER],
   [H - 0.6, FOLDER], [H + 0.3, SEARCHES],
   [again - 0.1, SEARCHES], [again + 0.6, LIST],
-  [S.mac - 0.6, LIST], [S.mac + 0.3, WHOLE],
+  ...(hasCloud ? [
+    [C + 2.6, LIST], [C + 3.4, STATUS],
+    [noted, STATUS], [noted + 0.8, DIALOG],
+    [saved + 0.05, DIALOG], [saved + 0.85, STATUS],
+    [cloudRead - 0.25, STATUS], [cloudRead + 0.55, BOTH],
+    [S.mac - 0.6, BOTH],
+  ] : [[S.mac - 0.6, LIST]]),
+  [S.mac + 0.3, WHOLE],
 ];
 
 // Words under the pictures: [from, to, title, line below]. In a title,
 // *…* is set in gold and _…_ in blue.
 const captions = [
   [S.instant + 0.5, S.instant + 5.2, "Results on *every keystroke.*", "Type, and the list is already there."],
-  [S.instant + 5.4, S.page - 0.25, "*Half a millisecond.*", "The time is the one the program shows, for a home folder of 41,223 files."],
+  [S.instant + 5.4, S.page - 0.25, "*Under half a millisecond.*", "The time is the one the program shows, for a home folder of 41,753 files."],
   [S.page + 0.1, S.page + 2.6, "Names _and_ contents, *together.*", "One box for file names, folders and the text inside documents."],
   [S.page + 2.9, S.scans - 0.3, "It shows *the page.*", "Every match is marked where it is written. F3 steps to the next."],
   [S.scans + 0.1, receiptTyped + 0.9, "Reads *scans and photos,* too.", "Scanned letters, receipts, screenshots: text recognition is built in."],
@@ -481,8 +509,15 @@ const captions = [
   [D + 0.1, dropped + 0.1, "Drag them *out of the window.*", "Into a folder, an email, a chat or an editor, on every system."],
   [dropped + 0.3, H - 0.25, "Copied, *never moved.*", "The files stay where they are: Anything offers a copy or a link, nothing else."],
   [H + 0.05, star - 0.2, "Recent searches, *one key away.*", "↑ in the empty search box, or the clock beside it. Enter searches again."],
-  [star + 0.05, S.mac - 0.3, "Keep the ones you need: *a star.*", "Saved searches stay at the top of that list until the star comes off."],
+  [star + 0.05, C - 0.3, "Keep the ones you need: *a star.*", "Saved searches stay at the top of that list until the star comes off."],
 ];
+if (hasCloud) captions.push(
+  [C + 0.05, noted - 0.1, "Cloud drives, *without the download.*", "Files that OneDrive, Google Drive, iCloud Drive or Dropbox keep online are found by name."],
+  [noted + 0.2, saved + 0.15, "One switch *reads what is in them.*", "Settings → Indexing. Off until you turn it on, as every file is fetched once."],
+  [saved + 0.35, cloudRead - 0.1, "Fetched, read, *handed straight back.*", "One file at a time, in the background, the newest first. None of them stays on the disk."],
+  [cloudRead + 0.1, photo - 0.15, "Now found *by what is in them.*", "What was read stays in the index. The files stay in the cloud."],
+  [photo + 0.1, S.mac - 0.3, "A photograph *in the cloud,* too.", "IMG_3318.jpg is kept online. Text recognition read its label in the same visit."],
+);
 
 // The Mac. Its pictures are of the whole screen; the camera is given in
 // dots of that screen, and goes as close as the letters in the window are
@@ -526,6 +561,13 @@ const marks = [
   [copiedAt + 0.15, D - 0.2, 535, 645, 109, 29, "", 2],
   [star + 0.25, again - 0.1, 14, 88, 632, 27, "saved", 1],
 ];
+if (hasCloud) marks.push(
+  [cloudTyped + 0.5, C + 2.7, 13, 101, 196, 24, "kept online", 1],
+  [C + 3.5, noted - 0.05, 703, 686, 154, 21, "", 2],
+  [ticked + 0.2, saved - 0.35, 298, 385, 404, 24, "", 1],
+  [cloudRead + 0.8, photo - 0.2, 6, 148, 698, 250, "", 2],
+  [photo + 0.6, S.mac - 0.5, 715, 277, 137, 8, "read from a photograph", 1],
+);
 // The same in the folder, around the three that arrived: [x, y, w, h].
 const arrived = [[172, 3, 66, 82], [357, 3, 71, 82], [442, 3, 88, 82]];
 const arrivedShown = [dropped + 1.3, H - 0.6];
@@ -539,10 +581,16 @@ const presses = [
   ["↓", downs],
   ["Ctrl+D", [star]],
   ["Enter", [again]],
+  ...(hasCloud ? [["↓", [cloudTyped + 0.3]], ["↓", [photo]]] : []),
 ];
-// The drag: from the third line of the list to the middle of the folder,
+// The drag: from the first line of the list to the middle of the folder,
 // in the coordinates of the window (x, y from the corner of its title bar).
-const FROM = [150, 247], TO = [1549, 423];
+const FROM = [150, 147], TO = [1549, 423];
+// The pointer in the settings: to what the status bar says of files kept
+// online, to the box that is ticked, and to Save; and when it clicks.
+const pointing = [[noted - 1.0, [960, 610]], [noted - 0.3, [782, 734]], [noted + 0.3, [782, 734]],
+  [ticked - 0.35, [309, 433]], [ticked + 0.35, [309, 433]], [saved - 0.35, [856, 667]]];
+const clicks = [noted, ticked, saved];
 // Kinds of documents, shown while the page is.
 const kinds = ["PDF", "Word", "Excel", "PowerPoint", "OpenDocument", "EPUB", "HTML", "source code"];
 for (const kind of kinds) {
@@ -554,7 +602,8 @@ for (const kind of kinds) {
 const chips = [...$("chips").children];
 // Moments at which the picture changes with a bang: light, and lines that
 // rush past.
-const bangs = [S.instant, S.page, S.scans, S.mistakes, S.power, S.rank, S.several, S.drag, S.recent, S.mac, S.end];
+const bangs = [S.instant, S.page, S.scans, S.mistakes, S.power, S.rank, S.several, S.drag, S.recent,
+  ...(hasCloud ? [S.cloud] : []), S.mac, S.end];
 const streaks = [];
 for (let i = 0; i < 26; i++) {
   const streak = document.createElement("div");
@@ -690,10 +739,12 @@ window.seek = async function (t) {
     key.style.boxShadow = `0 ${5 - down * 4}px 0 #9ea2b3, 0 16px 34px rgba(0,0,0,.55), 0 0 ${down * 40}px rgba(255,200,61,${down})`;
   }
 
-  // What is new in 0.4: said so while it is shown.
-  const fresh = shown(t, R - 0.1, R + 0.35, S.mac - 0.5, S.mac - 0.2);
-  $("newbadge").style.opacity = fresh;
-  $("newbadge").style.transform = `scale(${move(t, R - 0.1, R + 0.55, 0.6, 1, ease.back)})`;
+  // What is new in 0.4, and then in 0.6: said so while it is shown.
+  const later = hasCloud && t > C - 0.15;
+  const [from, to] = later ? [C, S.mac] : [R, C];
+  $("newbadge").textContent = later ? "New in 0.6" : "New in 0.4";
+  $("newbadge").style.opacity = shown(t, from - 0.1, from + 0.35, to - 0.5, to - 0.2);
+  $("newbadge").style.transform = `scale(${move(t, from - 0.1, from + 0.55, 0.6, 1, ease.back)})`;
 
   // The file manager beside the window, the hand that drags, and what
   // arrived in the folder.
@@ -710,15 +761,21 @@ window.seek = async function (t) {
   const pointer = shown(t, pressed - 0.4, pressed - 0.15, dropped + 0.6, dropped + 0.9);
   const click = shown(t, pressed - 0.08, pressed, pressed + 0.12, pressed + 0.3) +
     shown(t, dropped - 0.05, dropped, dropped + 0.05, dropped + 0.25);
-  $("pointer").style.opacity = pointer;
-  $("pointer").style.visibility = pointer > 0 ? "visible" : "hidden";
-  $("pointer").style.transform = `translate(${hand[0]}px, ${hand[1]}px) scale(${(1 - click * 0.15) / scale})`;
+  // The same pointer clicks in the settings later on.
+  const inSettings = hasCloud && t > C;
+  const tip = inSettings ? along(t, pointing) : hand;
+  const pointed = inSettings ? shown(t, pointing[0][0], pointing[0][0] + 0.25, saved + 0.3, saved + 0.6) : pointer;
+  const clicked = inSettings
+    ? clicks.reduce((sum, time) => sum + shown(t, time - 0.08, time, time + 0.12, time + 0.3), 0) : click;
+  $("pointer").style.opacity = pointed;
+  $("pointer").style.visibility = pointed > 0 ? "visible" : "hidden";
+  $("pointer").style.transform = `translate(${tip[0]}px, ${tip[1]}px) scale(${(1 - clicked * 0.15) / scale})`;
   const carry = Math.min(move(t, pressed + 0.05, carried[0] + 0.05, 0, 1, ease.out), 1 - move(t, dropped, dropped + 0.3, 0, 1, ease.in));
   const ghost = $("ghost");
   ghost.style.visibility = carry > 0 ? "visible" : "hidden";
   ghost.style.opacity = carry * 0.92;
   ghost.style.backgroundImage = film.linux["drag-1"] ? `url("${film.linux["drag-1"]}")` : "none";
-  ghost.style.backgroundPosition = "0 -198px";
+  ghost.style.backgroundPosition = "0 -98px";
   // Taken up from its place in the list; into the folder at the end.
   const lift = move(t, pressed, carried[0] + 0.2, 0, 1, ease.out);
   const sink = move(t, dropped, dropped + 0.3, 0, 1, ease.in);
