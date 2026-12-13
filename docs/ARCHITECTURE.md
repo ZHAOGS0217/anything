@@ -80,6 +80,36 @@ The number of groups split this way is capped.
 A wildcard pattern matches a whole word (in a name or in the text), a whole
 file name, or a file name without its extension — never a part of a word.
 
+One word of a query is nearly always one atom of one group. That is what
+lets any word be excluded (`-word`, `NOT word`) or be an alternative
+(`a | word`), and it is kept so on purpose:
+
+- `ext:mp3;!wav` and `type:!audio` are worked out as sets while parsing,
+  and come to one atom (which may be a negated one).
+- `folder:/mnt/video;~/Music;!/mnt/video/tmp` is one atom, `In`, with the
+  folders to be in and the folders to be in none of. The matcher turns each
+  list into one regular expression over folder paths and evaluates it once
+  for every directory of the table, as it does for terms that may match a
+  parent folder; per entry the test is a lookup by the entry's directory.
+  The paths are compared name by name (`/mnt/video` is not `/mnt/video2`),
+  from the top if they begin there and as the end of a path otherwise.
+- `folder:src` is one atom as well: the name, with `is_dir` saying that
+  only a folder may match it. (It used to be two groups, "a folder" and
+  "this name", which could neither be excluded as a whole nor be an
+  alternative.)
+
+Only a list of names with some left out (`folder:a;!b`), or a list of
+names that is excluded, comes to several groups. As such it cannot be an
+alternative: an alternative is in one group, so the others of that group
+would have to be repeated in each, and the search counts on a word being
+there once — one term has to be found in the text, two may be found in
+name and folder between them. The parser says so instead.
+
+A query whose parts make sense while the whole cannot (`folder:video
+ext:avi`: folders that are files with an extension) gets a warning that
+says what was most likely meant (`Query::contradiction`); it is looked for
+again once a filter has been joined to what was typed.
+
 ### Filters (`filters.rs`)
 
 A filter is a name and a piece of the search language (`ext:mp4;mkv`,

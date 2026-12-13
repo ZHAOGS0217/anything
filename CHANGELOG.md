@@ -1,5 +1,55 @@
 # What changed
 
+## 0.8.0
+
+- **Searching in a folder.** `folder:` with a path after it lets through
+  only what is in that folder — its files, its folders, and what those
+  hold: `folder:/mnt/video ext:avi` lists the AVI files there and nowhere
+  else, in the search box and as a filter of one's own. It found nothing
+  before: `folder:` meant "folders only" whatever came after it, and no
+  folder has an extension.
+  - The path is taken folder name by folder name (`/mnt/video2` is another
+    folder), `~` is the home folder, a path with spaces goes in quotes
+    (`folder:"/mnt/my films"`), and `*` and `?` stand for characters of
+    one folder name. A path that does not begin at the top is the end of
+    one: `folder:projects/atlas`, or `folder:video/` for every folder
+    named `video`.
+  - **Several folders, and folders left out.** `folder:~/Music;~/Videos`
+    is what is in either, and a folder after `!` is left out:
+    `folder:~/Videos;!~/Videos/tmp`.
+  - A folder that is not in the index — a mistyped path, a drive that
+    was never added — is said to be missing, as it would otherwise look
+    like a folder with nothing of the kind in it.
+  - Without a path, `folder:video` still lists the folders of that name.
+    Asked for an extension, a size or a kind of file as well, it can find
+    nothing; that is said now, with how the files in a folder are asked
+    for — in the status bar, under **No results**, where a filter is
+    edited, and on the command line.
+- **Several kinds of file.** `type:audio;video` is everything that is
+  either, as `ext:mp4;mkv` is for extensions. (It was understood before,
+  and written down nowhere.)
+- **All but these.** A value after `!` is left out: `type:audio ext:!wav`
+  is the audio files that are not WAV, `type:!folder` everything but
+  folders, `ext:!tmp;!bak` neither of the two. So it is in the other
+  filters: `name:!draft`, `path:!node_modules`, `size:!empty`,
+  `modified:!today`.
+- **`AND` and `NOT`**, next to `OR`: `budget AND NOT draft`, `type:audio
+  NOT ext:wav`. In capital letters only; in small letters, and in quotes,
+  they are words to search for like any other.
+- A filter written apart from its value — `type: video`,
+  `folder: /mnt/video` — still looks for the word after the space, as it
+  has to (`Name: Ann`, pasted from a letter, is no filter); but it is
+  said now that nothing comes after the filter, and how the two are
+  written together.
+- `folder:src;lib` and `file:main;lib` take several names.
+- `-folder:src`, and `folder:src` as an alternative (`budget |
+  folder:src`), mean what they say. The first let files through whose name
+  had `src` in it, and the second asked for the name whichever alternative
+  was met.
+- Under **No results**, the window says what the search cannot mean (an
+  unknown `type:`, a size or date that cannot be read), and not only in
+  the status bar.
+
 ## 0.7.0
 
 - **Filters.** A list next to the search box narrows whatever is searched

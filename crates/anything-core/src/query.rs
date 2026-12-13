@@ -1,19 +1,26 @@
 //! The search query language.
 //!
 //! ```text
-//! budget 2024              both words (AND)
+//! budget 2024              both words (`budget AND 2024` says the same)
 //! "annual report"          exact phrase
-//! invoice | receipt        either (OR)
-//! report -draft            exclude
+//! invoice | receipt        either (also `invoice OR receipt`)
+//! report -draft            exclude (also `!draft`, `NOT draft`)
 //! *.pdf  rep?rt*           wildcards (a whole word, or the whole file name)
-//! ext:pdf,docx             extension filter
-//! type:doc|image|video…    category filter
+//! ext:pdf;docx             extension filter
+//! type:audio;video         category filter
+//! ext:!tmp  type:!folder   all but these; `type:audio ext:!wav`
 //! name:foo  path:src  content:foo    restrict where a term matches
 //! size:>10mb  size:1kb..1mb  size:empty
 //! modified:today  modified:7d  modified:2024-05  modified:>2024-01-01
 //! folder:  file:           only folders / only files
+//! folder:src  file:a;b     only those of them with such a name
+//! folder:/mnt/video        only what is in that folder, or further in
+//! folder:~/a;~/b;!~/a/tmp  in one of several folders, and not in another
 //! regex:^IMG_\d+           regular expression
 //! ```
+//!
+//! `AND`, `OR` and `NOT` are operators in capital letters only; in small
+//! letters, and in quotes, they are words like any other.
 //!
 //! Parsing never fails: anything that is not recognised as syntax is treated
 //! as literal text, which is what a search box should do. Problems worth
@@ -107,6 +114,19 @@ pub enum AtomKind {
     /// Modification time, nanoseconds since the Unix epoch.
     Modified(Range<i64>),
     IsDir(bool),
+    /// Where the entry is: in one of the folders `any` (if there are any)
+    /// and in none of the folders `none`. In a folder is what the folder
+    /// holds, and what the folders inside it hold; the folder itself is
+    /// not.
+    ///
+    /// The folders are paths as they were typed (see [`crate::matcher`] for
+    /// how they are read): `/mnt/video` and `C:\Videos` are those folders,
+    /// `~/Music` is in the home folder, and `projects/atlas` or `video/` is
+    /// any folder whose path ends that way.
+    In {
+        any: Vec<String>,
+        none: Vec<String>,
+    },
     /// A filter that could not be understood: matches nothing.
     Never,
 }
@@ -115,6 +135,20 @@ pub enum AtomKind {
 pub struct Atom {
     pub negated: bool,
     pub kind: AtomKind,
+    /// The entry has to be a folder (`Some(true)`) or a file
+    /// (`Some(false)`) for the atom to match it: `folder:src`, `file:src`.
+    pub is_dir: Option<bool>,
+}
+
+impl Atom {
+    /// An atom that matches what `kind` matches.
+    pub fn new(kind: AtomKind) -> Atom {
+        Atom {
+            negated: false,
+            kind,
+            is_dir: None,
+        }
+    }
 }
 
 /// Alternatives: the group matches if any atom matches.
@@ -137,6 +171,38 @@ impl Query {
 
     pub fn atoms(&self) -> impl Iterator<Item = &Atom> {
         self.groups.iter().flat_map(|g| g.alts.iter())
+    }
+
+    /// Why the query can find nothing, where each part of it makes sense
+    /// and only the whole does not: `folder:video ext:avi` asks for folders
+    /// that are files with an extension. It is what somebody writes who
+    /// wants the files *in* a folder, so that is what the answer is about.
+    pub fn contradiction(&self) -> Option<String> {
+        let folders = |atom: &Atom| {
+            !atom.negated && (atom.is_dir == Some(true) || atom.kind == AtomKind::IsDir(true))
+        };
+        let files = |atom: &Atom| {
+            !atom.negated
+                && (atom.is_dir == Some(false)
+                    || match &atom.kind {
+                        AtomKind::IsDir(false) | AtomKind::Ext(_) | AtomKind::Size(_) => true,
+                        AtomKind::Type(cats) => !cats.contains(&Category::Folder),
+                        _ => false,
+                    })
+        };
+        let only_folders = self.groups.iter().any(|g| g.alts.iter().all(folders));
+        let only_files = self.groups.iter().any(|g| g.alts.iter().all(files));
+        (only_folders && only_files).then(|| {
+            let example = if cfg!(windows) {
+                r"folder:C:\Videos"
+            } else {
+                "folder:/mnt/video"
+            };
+            format!(
+                "\u{201c}folder:\u{201d} lists folders only, so nothing here can match. \
+                 To search inside a folder, write its path: {example}"
+            )
+        })
     }
 }
 
@@ -171,44 +237,114 @@ pub fn parse(input: &str, options: &SearchOptions, now: Now) -> Query {
     }
     if options.regex {
         query.groups.push(Group {
-            alts: vec![Atom {
-                negated: false,
-                kind: AtomKind::Regex {
-                    pattern: input.to_string(),
-                    scope: Scope::Any,
-                },
-            }],
+            alts: vec![Atom::new(AtomKind::Regex {
+                pattern: input.to_string(),
+                scope: Scope::Any,
+            })],
         });
         return query;
     }
     let mut pending_or = false;
-    for word in split_words(input) {
+    // The word before, if it came to more than one group.
+    let mut several: Option<String> = None;
+    // A filter was written apart from its value, and that has been said.
+    let mut apart = false;
+    let mut words = split_words(input).into_iter().peekable();
+    while let Some(word) = words.next() {
         match word {
             Word::Or => {
                 pending_or = !query.groups.is_empty();
             }
             Word::Text(raw) => {
-                let (atom, extra) = parse_atom(&raw, now, &mut query.warnings);
-                let Some(atom) = atom else { continue };
-                if pending_or {
-                    query.groups.last_mut().unwrap().alts.push(atom);
-                } else {
-                    query.groups.push(Group { alts: vec![atom] });
+                if let Some(Word::Text(next)) = words.peek() {
+                    if let Some(together) = written_apart(&raw, next, now) {
+                        query.warnings.push(format!(
+                            "Nothing comes after \u{201c}{}\u{201d}. A filter and its value \
+                             are written without a space between them: {together}",
+                            raw.text
+                        ));
+                        apart = true;
+                    }
                 }
-                pending_or = false;
-                if let Some(extra) = extra {
-                    query.groups.push(Group { alts: vec![extra] });
+                let clauses = parse_word(&raw, now, &mut query.warnings);
+                if clauses.is_empty() {
+                    continue;
+                }
+                let alternative = std::mem::take(&mut pending_or);
+                let before = several.take();
+                if !alternative {
+                    if clauses.len() > 1 {
+                        several = Some(raw.text.clone());
+                    }
+                    query
+                        .groups
+                        .extend(clauses.into_iter().map(|alts| Group { alts }));
+                } else if before.is_none() && clauses.len() == 1 {
+                    let last = query.groups.last_mut().unwrap();
+                    last.alts.extend(clauses.into_iter().flatten());
+                } else {
+                    // Groups all have to match, and an alternative is in
+                    // one group: a word that is several groups would have
+                    // to be written out once for each of them.
+                    let word = before.unwrap_or(raw.text);
+                    query.warnings.push(format!(
+                        "\u{201c}{word}\u{201d} asks for several things at once, and so \
+                         cannot be one of two alternatives (|, OR)."
+                    ));
+                    query.groups.push(Group {
+                        alts: vec![Atom::new(AtomKind::Never)],
+                    });
                 }
             }
         }
     }
+    // One thing at a time: `folder: /mnt/video ext:avi` is put right by
+    // taking the space out.
+    if let Some(contradiction) = query.contradiction().filter(|_| !apart) {
+        query.warnings.push(contradiction);
+    }
     query
+}
+
+/// `type: video`, `folder: /mnt/video`: a filter and, after a space, what
+/// was meant to be its value. Returns the two as they are written together.
+///
+/// The words are read as they stand all the same, a filter that asks for
+/// nothing and a word to search for: what is pasted into the search box
+/// (`Name: Ann`) is not a filter because it looks like one.
+fn written_apart(word: &RawWord, next: &RawWord, now: Now) -> Option<String> {
+    let known = |word: &RawWord| {
+        let (key, value) = key_and_value(word)?;
+        let asks_for = parse_filter(&key, &RawWord::default(), now, &mut Vec::new())?;
+        Some((key, value, asks_for))
+    };
+    let mut filter = word.clone();
+    if matches!(filter.first_unquoted(), Some('-' | '!')) {
+        filter = filter.skip_chars(1);
+    }
+    let (_, value, asks_for) = known(&filter)?;
+    if !value.is_empty() || next.not || known(next).is_some() {
+        return None;
+    }
+    // `folder:` and `file:` say something alone; only a path after
+    // `folder:` cannot have been meant as a word of its own.
+    let folders = asks_for == one(Some(Atom::new(AtomKind::IsDir(true))));
+    let meant = asks_for.is_empty() || (folders && is_place(&next.text));
+    let quote = if next.had_quotes { "\"" } else { "" };
+    meant.then(|| format!("{}{quote}{}{quote}", word.text, next.text))
 }
 
 enum Word {
     Text(RawWord),
     Or,
 }
+
+/// Groups that all have to match: what one word of a query asks for. One
+/// group of one atom for nearly every word.
+type Clauses = Vec<Vec<Atom>>;
+
+/// The alternatives one excluded word may come to, at most.
+const MAX_NEGATED: usize = 64;
 
 /// One whitespace-delimited word of the query, with quote information kept.
 #[derive(Debug, Default, Clone)]
@@ -223,6 +359,8 @@ struct RawWord {
     had_quotes: bool,
     /// Byte offset in the input just past the word.
     end: usize,
+    /// `NOT` was written before the word.
+    not: bool,
 }
 
 impl RawWord {
@@ -248,6 +386,7 @@ impl RawWord {
             open_quote: self.open_quote,
             had_quotes: self.had_quotes,
             end: self.end,
+            not: self.not,
         }
     }
 
@@ -274,16 +413,25 @@ fn split_words(input: &str) -> Vec<Word> {
     let mut words = Vec::new();
     let mut cur = RawWord::default();
     let mut in_quote = false;
-    let flush = |cur: &mut RawWord, words: &mut Vec<Word>, end: usize| {
-        if !cur.is_empty() {
-            let mut w = std::mem::take(cur);
-            w.end = end;
-            if w.text == "OR" && !w.had_quotes {
-                words.push(Word::Or);
-            } else {
-                words.push(Word::Text(w));
+    // `NOT` was written, and the word it excludes is still to come.
+    let mut not = false;
+    let mut flush = |cur: &mut RawWord, words: &mut Vec<Word>, end: usize| {
+        if cur.is_empty() {
+            return;
+        }
+        let mut w = std::mem::take(cur);
+        if !w.had_quotes {
+            match w.text.as_str() {
+                "OR" => return words.push(Word::Or),
+                // Words are and-ed as it is.
+                "AND" => return,
+                "NOT" => return not = !not,
+                _ => {}
             }
         }
+        w.end = end;
+        w.not = std::mem::take(&mut not);
+        words.push(Word::Text(w));
     };
     for (at, c) in input.char_indices() {
         if in_quote {
@@ -335,16 +483,20 @@ pub fn plain_terms(input: &str, options: &SearchOptions, now: Now) -> Vec<PlainT
         if raw.had_quotes {
             continue;
         }
-        let (atom, extra) = parse_atom(&raw, now, &mut warnings);
-        for atom in [atom, extra].into_iter().flatten() {
+        for atom in parse_word(&raw, now, &mut warnings).into_iter().flatten() {
             let AtomKind::Text { text, scope, .. } = &atom.kind else {
                 continue;
             };
             // Without quotes the term's text is the end of the word as typed.
             let end = offset + raw.end;
-            if !atom.negated && input[..end].ends_with(text.as_str()) {
+            if atom.negated || !input[..end].ends_with(text.as_str()) {
+                continue;
+            }
+            let range = end - text.len()..end;
+            // One place in the text is one term, whatever the word came to.
+            if terms.iter().all(|term: &PlainTerm| term.range != range) {
                 terms.push(PlainTerm {
-                    range: end - text.len()..end,
+                    range,
                     scope: *scope,
                 });
             }
@@ -353,45 +505,91 @@ pub fn plain_terms(input: &str, options: &SearchOptions, now: Now) -> Vec<PlainT
     terms
 }
 
-/// Parse one word into an atom, plus an optional extra atom that must be
-/// AND-ed (used by `folder:name`).
-fn parse_atom(
-    word: &RawWord,
-    now: Now,
-    warnings: &mut Vec<String>,
-) -> (Option<Atom>, Option<Atom>) {
+/// Parse one word into the groups it asks for: none for a word that asks
+/// for nothing yet (`ext:`), one for nearly every other.
+fn parse_word(word: &RawWord, now: Now, warnings: &mut Vec<String>) -> Clauses {
+    let mut negated = word.not;
     let mut word = word.clone();
-    let mut negated = false;
     if matches!(word.first_unquoted(), Some('-' | '!')) && word.text.chars().count() > 1 {
-        negated = true;
+        negated = !negated;
         word = word.skip_chars(1);
     }
+    let clauses = parse_positive(&word, now, warnings);
+    if !negated {
+        return clauses;
+    }
+    negate(&clauses).unwrap_or_else(|| {
+        warnings.push(format!(
+            "\u{201c}{}\u{201d} lists too much to be excluded as a whole.",
+            word.text
+        ));
+        vec![vec![Atom::new(AtomKind::Never)]]
+    })
+}
+
+/// A word without what excludes it.
+fn parse_positive(word: &RawWord, now: Now, warnings: &mut Vec<String>) -> Clauses {
     // key:value — the key must be unquoted and known.
+    if let Some((key, value)) = key_and_value(word) {
+        if let Some(clauses) = parse_filter(&key, &value, now, warnings) {
+            return clauses;
+        }
+    }
+    one(text_atom(word, Scope::Any).map(Atom::new))
+}
+
+/// A word taken apart at its first colon outside quotes: what is before it
+/// in small letters, and what is after it.
+fn key_and_value(word: &RawWord) -> Option<(String, RawWord)> {
     let colon = word
         .text
         .char_indices()
         .zip(&word.quoted_mask)
         .find(|((_, c), q)| *c == ':' && !**q)
-        .map(|((i, _), _)| i);
-    if let Some(colon) = colon {
-        let key = word.text[..colon].to_ascii_lowercase();
-        let key_chars = word.text[..colon].chars().count();
-        let value = word.skip_chars(key_chars + 1);
-        if let Some(result) = parse_filter(&key, &value, now, warnings) {
-            let (kind, extra) = result;
-            return (
-                kind.map(|kind| Atom { negated, kind }),
-                extra.map(|kind| Atom {
-                    negated: false,
-                    kind,
-                }),
-            );
-        }
+        .map(|((i, _), _)| i)?;
+    let key = word.text[..colon].to_ascii_lowercase();
+    let key_chars = word.text[..colon].chars().count();
+    Some((key, word.skip_chars(key_chars + 1)))
+}
+
+/// The groups of one atom, if there is one.
+fn one(atom: Option<Atom>) -> Clauses {
+    atom.into_iter().map(|atom| vec![atom]).collect()
+}
+
+/// What matches where `clauses` do not, or `None` if that is more than
+/// [`MAX_NEGATED`] groups.
+///
+/// Not all of the groups match where one of them does not, and a group does
+/// not where none of its atoms does. As groups that all have to match, that
+/// is one group for every way of taking one atom from each: `-folder:a;b`
+/// is two groups (not `a`, not `b`), and the two groups of `folder:a;!b`
+/// are excluded by one (not `a`, or `b`).
+fn negate(clauses: &Clauses) -> Option<Clauses> {
+    if clauses.is_empty() {
+        // Nothing was asked for, and nothing is excluded.
+        return Some(Vec::new());
     }
-    (
-        text_atom(&word, Scope::Any).map(|kind| Atom { negated, kind }),
-        None,
-    )
+    let mut negated: Clauses = vec![Vec::new()];
+    for clause in clauses {
+        if negated.len() * clause.len() > MAX_NEGATED {
+            return None;
+        }
+        negated = negated
+            .iter()
+            .flat_map(|so_far| {
+                clause.iter().map(move |atom| {
+                    let mut group = so_far.clone();
+                    group.push(Atom {
+                        negated: !atom.negated,
+                        ..atom.clone()
+                    });
+                    group
+                })
+            })
+            .collect();
+    }
+    Some(negated)
 }
 
 fn text_atom(word: &RawWord, scope: Scope) -> Option<AtomKind> {
@@ -416,7 +614,123 @@ fn text_atom(word: &RawWord, scope: Scope) -> Option<AtomKind> {
     })
 }
 
-type FilterResult = (Option<AtomKind>, Option<AtomKind>);
+/// The value of a filter without the `!` before it, and whether there was
+/// one: `name:!draft` is what `-name:draft` is. A `!` in quotes is a
+/// character like any other, and one with nothing after it says nothing
+/// yet.
+fn without_not(value: &RawWord) -> (RawWord, bool) {
+    if value.first_unquoted() == Some('!') {
+        (value.skip_chars(1), value.text.chars().count() > 1)
+    } else {
+        (value.clone(), false)
+    }
+}
+
+/// The values of a filter that takes several, `a;b;!c`, each with whether
+/// it is one to leave out (`!c`). Separators and `!` in quotes are
+/// characters like any other.
+fn list_items(value: &RawWord, separators: &[char]) -> Vec<(RawWord, bool)> {
+    let mut items = Vec::new();
+    let mut flush = |item: &mut RawWord| {
+        let (item, excluded) = without_not(&std::mem::take(item));
+        if !item.text.is_empty() {
+            items.push((item, excluded));
+        }
+    };
+    let mut item = RawWord::default();
+    for (c, quoted) in value.text.chars().zip(value.quoted_mask.iter().copied()) {
+        if !quoted && separators.contains(&c) {
+            flush(&mut item);
+        } else {
+            item.push(c, quoted);
+            item.had_quotes |= quoted;
+        }
+    }
+    item.open_quote = value.open_quote;
+    flush(&mut item);
+    items
+}
+
+/// The atom for a list of things an entry is one of (`ext:`, `type:`): one
+/// of `any` that is not among `none`, or, with nothing in `any`, whatever
+/// is none of `none`.
+fn one_of<T: PartialEq>(
+    mut any: Vec<T>,
+    none: Vec<T>,
+    kind: impl Fn(Vec<T>) -> AtomKind,
+) -> Clauses {
+    if any.is_empty() {
+        return one((!none.is_empty()).then(|| Atom {
+            negated: true,
+            ..Atom::new(kind(none))
+        }));
+    }
+    any.retain(|wanted| !none.contains(wanted));
+    one(Some(Atom::new(kind(any))))
+}
+
+/// Is this value of `folder:` a path, and so a place to look in, and not
+/// part of a folder's name?
+fn is_place(text: &str) -> bool {
+    let drive = matches!(text.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
+    text.contains(['/', '\\']) || text == "~" || drive
+}
+
+/// `folder:` and `file:`: only folders, only files. With names
+/// (`folder:src`, `file:a;b`), those of them whose name matches one, and
+/// none whose name matches one after a `!`.
+///
+/// A value of `folder:` that is a path says where to look instead, and
+/// lets through whatever is there: `folder:/mnt/video`.
+fn entry_kind(value: &RawWord, folders: bool) -> Clauses {
+    let (mut any, mut none) = (Vec::new(), Vec::new());
+    let (mut names, mut not_names) = (Vec::new(), Vec::new());
+    for (item, excluded) in list_items(value, &[';']) {
+        if folders && is_place(&item.text) {
+            if excluded {
+                none.push(item.text);
+            } else {
+                any.push(item.text);
+            }
+        } else if let Some(kind) = text_atom(&item, Scope::Name) {
+            let atom = Atom {
+                negated: excluded,
+                kind,
+                is_dir: Some(folders),
+            };
+            if excluded {
+                not_names.push(atom);
+            } else {
+                names.push(atom);
+            }
+        }
+    }
+    if any.is_empty() && none.is_empty() && names.is_empty() && not_names.is_empty() {
+        return one(Some(Atom::new(AtomKind::IsDir(folders))));
+    }
+    let mut clauses = Clauses::new();
+    let mut wanted = Vec::new();
+    if !any.is_empty() {
+        // Places alone are one atom, so that they can be an alternative
+        // and be excluded like any other filter.
+        let none = if names.is_empty() {
+            std::mem::take(&mut none)
+        } else {
+            Vec::new()
+        };
+        wanted.push(Atom::new(AtomKind::In { any, none }));
+    }
+    wanted.append(&mut names);
+    if !wanted.is_empty() {
+        clauses.push(wanted);
+    }
+    if !none.is_empty() {
+        let any = Vec::new();
+        clauses.push(vec![Atom::new(AtomKind::In { any, none })]);
+    }
+    clauses.extend(not_names.into_iter().map(|atom| vec![atom]));
+    clauses
+}
 
 /// Returns `None` when `key` is not a filter keyword (the word is then plain
 /// text, e.g. `C:\dir` or `http://x`).
@@ -425,93 +739,113 @@ fn parse_filter(
     value: &RawWord,
     now: Now,
     warnings: &mut Vec<String>,
-) -> Option<FilterResult> {
-    let v = value.text.as_str();
-    let one = |kind: AtomKind| Some((Some(kind), None));
-    match key {
+) -> Option<Clauses> {
+    let never = || one(Some(Atom::new(AtomKind::Never)));
+    // A term that is matched in one place only.
+    let scoped = |scope: Scope| {
+        let (value, negated) = without_not(value);
+        one(text_atom(&value, scope).map(|kind| Atom {
+            negated,
+            ..Atom::new(kind)
+        }))
+    };
+    Some(match key {
         "ext" | "extension" => {
-            let exts: Vec<String> = v
-                .split([',', ';'])
-                .map(|e| {
-                    e.trim()
-                        .trim_start_matches("*.")
-                        .trim_start_matches('.')
-                        .to_lowercase()
-                })
-                .filter(|e| !e.is_empty())
-                .collect();
-            if exts.is_empty() {
-                // Still typing "ext:" — no constraint yet.
-                return Some((None, None));
+            let (mut any, mut none) = (Vec::new(), Vec::new());
+            for (item, excluded) in list_items(value, &[',', ';']) {
+                let ext = item
+                    .text
+                    .trim()
+                    .trim_start_matches("*.")
+                    .trim_start_matches('.')
+                    .to_lowercase();
+                if ext.is_empty() {
+                    continue;
+                }
+                let list = if excluded { &mut none } else { &mut any };
+                if !list.contains(&ext) {
+                    list.push(ext);
+                }
             }
-            one(AtomKind::Ext(exts))
+            // Nothing in either: still typing "ext:", no constraint yet.
+            one_of(any, none, AtomKind::Ext)
         }
         "type" | "kind" => {
-            if v.is_empty() {
-                return Some((None, None));
-            }
-            let mut cats = Vec::new();
-            for part in v.split([',', ';']) {
-                match Category::parse(part.trim()) {
-                    Some(mut c) => cats.append(&mut c),
+            let (mut any, mut none) = (Vec::new(), Vec::new());
+            for (item, excluded) in list_items(value, &[',', ';']) {
+                let part = item.text.trim();
+                match Category::parse(part) {
+                    Some(cats) if excluded => none.extend(cats),
+                    Some(cats) => any.extend(cats),
                     None => {
                         warnings.push(format!(
                             "Unknown type \u{201c}{part}\u{201d}. Try: doc, pdf, sheet, slides, text, code, image, audio, video, archive, exe, ebook, folder."
                         ));
-                        return one(AtomKind::Never);
+                        return Some(never());
                     }
                 }
             }
-            cats.sort_by_key(|c| *c as u8);
-            cats.dedup();
-            one(AtomKind::Type(cats))
-        }
-        "name" => Some((text_atom(value, Scope::Name), None)),
-        "path" | "in" => Some((text_atom(value, Scope::Path), None)),
-        "content" | "contents" | "text" => Some((text_atom(value, Scope::Content), None)),
-        "regex" | "re" => {
-            if v.is_empty() {
-                return Some((None, None));
-            }
-            one(AtomKind::Regex {
-                pattern: v.to_string(),
-                scope: Scope::Any,
+            one_of(any, none, |mut cats| {
+                cats.sort_by_key(|c| *c as u8);
+                cats.dedup();
+                AtomKind::Type(cats)
             })
         }
-        "folder" | "folders" | "dir" => {
-            Some((Some(AtomKind::IsDir(true)), text_atom(value, Scope::Name)))
+        "name" => scoped(Scope::Name),
+        "path" | "in" => scoped(Scope::Path),
+        "content" | "contents" | "text" => scoped(Scope::Content),
+        "regex" | "re" => {
+            // As it is written: a `!` is the expression's.
+            let pattern = value.text.clone();
+            one((!pattern.is_empty()).then(|| {
+                Atom::new(AtomKind::Regex {
+                    pattern,
+                    scope: Scope::Any,
+                })
+            }))
         }
-        "file" | "files" => Some((Some(AtomKind::IsDir(false)), text_atom(value, Scope::Name))),
+        "folder" | "folders" | "dir" => entry_kind(value, true),
+        "file" | "files" => entry_kind(value, false),
         "size" => {
+            let (value, negated) = without_not(value);
+            let v = value.text.as_str();
             if v.is_empty() {
-                return Some((None, None));
+                return Some(Vec::new());
             }
             match parse_size_filter(v) {
-                Some(range) => one(AtomKind::Size(range)),
+                Some(range) => one(Some(Atom {
+                    negated,
+                    ..Atom::new(AtomKind::Size(range))
+                })),
                 None => {
                     warnings.push(format!(
                         "Cannot understand size \u{201c}{v}\u{201d}. Examples: size:>10mb, size:1kb..1mb, size:empty."
                     ));
-                    one(AtomKind::Never)
+                    never()
                 }
             }
         }
         "modified" | "dm" | "date" | "datemodified" => {
+            let (value, negated) = without_not(value);
+            let v = value.text.as_str();
             if v.is_empty() {
-                return Some((None, None));
+                return Some(Vec::new());
             }
             match parse_date_filter(v, now) {
-                Some(range) => one(AtomKind::Modified(range)),
+                Some(range) => one(Some(Atom {
+                    negated,
+                    ..Atom::new(AtomKind::Modified(range))
+                })),
                 None => {
                     warnings.push(format!(
                         "Cannot understand date \u{201c}{v}\u{201d}. Examples: modified:today, modified:7d, modified:2024-05, modified:>2024-01-01."
                     ));
-                    one(AtomKind::Never)
+                    never()
                 }
             }
         }
-        _ => None,
-    }
+        _ => return None,
+    })
 }
 
 // ------------------------------------------------------------------- sizes
@@ -954,13 +1288,416 @@ mod tests {
         ));
     }
 
+    fn name(t: &str) -> AtomKind {
+        AtomKind::Text {
+            text: t.into(),
+            scope: Scope::Name,
+            quoted: false,
+            open_quote: false,
+        }
+    }
+
+    /// The atom of `folder:t` (or `file:t`).
+    fn named(t: &str, is_dir: bool) -> Atom {
+        Atom {
+            negated: false,
+            kind: name(t),
+            is_dir: Some(is_dir),
+        }
+    }
+
+    fn not(atom: Atom) -> Atom {
+        Atom {
+            negated: !atom.negated,
+            ..atom
+        }
+    }
+
+    fn places(any: &[&str], none: &[&str]) -> Atom {
+        let list = |places: &[&str]| places.iter().map(|place| place.to_string()).collect();
+        Atom::new(AtomKind::In {
+            any: list(any),
+            none: list(none),
+        })
+    }
+
+    fn groups(q: &Query) -> Vec<Vec<Atom>> {
+        q.groups.iter().map(|group| group.alts.clone()).collect()
+    }
+
     #[test]
     fn folder_and_file() {
         assert_eq!(kinds(&p("folder:")), [[(false, AtomKind::IsDir(true))]]);
-        let q = p("folder:src");
-        assert_eq!(q.groups.len(), 2);
-        assert_eq!(kinds(&q)[0], [(false, AtomKind::IsDir(true))]);
         assert_eq!(kinds(&p("file:")), [[(false, AtomKind::IsDir(false))]]);
+        // With a name: one atom, which only a folder (a file) can match.
+        assert_eq!(groups(&p("folder:src")), [[named("src", true)]]);
+        assert_eq!(groups(&p("dir:src")), [[named("src", true)]]);
+        assert_eq!(groups(&p("file:src")), [[named("src", false)]]);
+        let q = p("folder:pro*");
+        assert_eq!(q.groups[0].alts[0].is_dir, Some(true));
+        assert!(matches!(&q.groups[0].alts[0].kind, AtomKind::Glob { .. }));
+        // Several names: any of them.
+        assert_eq!(
+            groups(&p("folder:src;lib")),
+            [[named("src", true), named("lib", true)]]
+        );
+        assert_eq!(
+            groups(&p("file:a;b")),
+            [[named("a", false), named("b", false)]]
+        );
+        // A comma belongs to a name.
+        assert_eq!(groups(&p("folder:a,b")), [[named("a,b", true)]]);
+        // Excluded: not a folder of that name, which is one atom too.
+        assert_eq!(groups(&p("-folder:src")), [[not(named("src", true))]]);
+        assert_eq!(groups(&p("folder:!src")), [[not(named("src", true))]]);
+        assert_eq!(
+            groups(&p("-folder:")),
+            [[not(Atom::new(AtomKind::IsDir(true)))]]
+        );
+        // A name and a name to leave out are two things to ask for.
+        assert_eq!(
+            groups(&p("folder:src;!lib")),
+            [vec![named("src", true)], vec![not(named("lib", true))]]
+        );
+        // Still being typed.
+        for typing in ["folder:;", "folder:!", "folder:*", "folder:;;!"] {
+            assert_eq!(
+                kinds(&p(typing)),
+                [[(false, AtomKind::IsDir(true))]],
+                "{typing}"
+            );
+        }
+        // As an alternative.
+        assert_eq!(
+            groups(&p("budget | folder:src")),
+            [[Atom::new(text("budget")), named("src", true)]]
+        );
+        assert!(p("budget | folder:src").warnings.is_empty());
+    }
+
+    #[test]
+    fn folder_with_a_path_is_where_to_look() {
+        assert_eq!(
+            groups(&p("folder:/mnt/video ext:avi")),
+            [
+                vec![places(&["/mnt/video"], &[])],
+                vec![Atom::new(AtomKind::Ext(vec!["avi".into()]))],
+            ]
+        );
+        assert!(p("folder:/mnt/video ext:avi").warnings.is_empty());
+        // The paths of other systems, of the home folder, and ends of paths.
+        for place in [
+            r"C:\Videos",
+            "C:",
+            "~",
+            "~/Music",
+            "video/",
+            "projects/atlas",
+            "/",
+        ] {
+            assert_eq!(
+                groups(&p(&format!("folder:{place}"))),
+                [[places(&[place], &[])]],
+                "{place}"
+            );
+        }
+        // Several folders, and folders to leave out, are one atom.
+        assert_eq!(
+            groups(&p("folder:/mnt/video;~/Music")),
+            [[places(&["/mnt/video", "~/Music"], &[])]]
+        );
+        assert_eq!(
+            groups(&p("folder:/mnt/video;!/mnt/video/tmp;/mnt/music")),
+            [[places(&["/mnt/video", "/mnt/music"], &["/mnt/video/tmp"])]]
+        );
+        assert_eq!(
+            groups(&p("folder:!/mnt/tmp;!/mnt/old")),
+            [[places(&[], &["/mnt/tmp", "/mnt/old"])]]
+        );
+        // And so can be excluded, or be an alternative, like any filter.
+        assert_eq!(
+            groups(&p("-folder:/mnt/video")),
+            [[not(places(&["/mnt/video"], &[]))]]
+        );
+        assert_eq!(
+            groups(&p("folder:/mnt/video | folder:/mnt/music | budget")),
+            [[
+                places(&["/mnt/video"], &[]),
+                places(&["/mnt/music"], &[]),
+                Atom::new(text("budget")),
+            ]]
+        );
+        // In quotes a path may have spaces, and separators of lists.
+        assert_eq!(
+            groups(&p(r#"folder:"/mnt/my videos;old";/mnt/music"#)),
+            [[places(&["/mnt/my videos;old", "/mnt/music"], &[])]]
+        );
+        // A path next to a name: in the one, or a folder named the other.
+        assert_eq!(
+            groups(&p("folder:/mnt/video;music;!/mnt/video/tmp")),
+            [
+                vec![places(&["/mnt/video"], &[]), named("music", true)],
+                vec![places(&[], &["/mnt/video/tmp"])],
+            ]
+        );
+        // `file:` has no places: a path is searched for in the file's.
+        assert_eq!(groups(&p("file:src/main")), [[named("src/main", false)]]);
+    }
+
+    #[test]
+    fn several_values_and_values_left_out() {
+        let ext = |exts: &[&str]| AtomKind::Ext(exts.iter().map(|e| e.to_string()).collect());
+        assert_eq!(
+            kinds(&p("type:audio;video")),
+            [[(
+                false,
+                AtomKind::Type(vec![Category::Audio, Category::Video])
+            )]]
+        );
+        assert_eq!(
+            kinds(&p("type:audio ext:!wav")),
+            [
+                vec![(false, AtomKind::Type(vec![Category::Audio]))],
+                vec![(true, ext(&["wav"]))],
+            ]
+        );
+        assert_eq!(kinds(&p("ext:!wav;!avi")), [[(true, ext(&["wav", "avi"]))]]);
+        assert_eq!(
+            kinds(&p("ext:!.WAV,!*.avi")),
+            [[(true, ext(&["wav", "avi"]))]]
+        );
+        // Excluded twice is asked for.
+        assert_eq!(kinds(&p("-ext:!wav")), [[(false, ext(&["wav"]))]]);
+        assert_eq!(kinds(&p("NOT -ext:wav")), [[(false, ext(&["wav"]))]]);
+        // Among those asked for, the ones left out are left out.
+        assert_eq!(kinds(&p("ext:mp3;wav;!wav")), [[(false, ext(&["mp3"]))]]);
+        assert_eq!(kinds(&p("ext:mp3;!wav")), [[(false, ext(&["mp3"]))]]);
+        assert_eq!(kinds(&p("ext:wav;!wav")), [[(false, ext(&[]))]]);
+        assert_eq!(
+            kinds(&p("type:!audio;!video")),
+            [[(true, AtomKind::Type(vec![Category::Audio, Category::Video]))]]
+        );
+        assert_eq!(
+            kinds(&p("type:doc;!pdf")),
+            [[(
+                false,
+                AtomKind::Type(vec![
+                    Category::Document,
+                    Category::Spreadsheet,
+                    Category::Presentation,
+                    Category::Ebook,
+                ])
+            )]]
+        );
+        let q = p("type:!spaceship");
+        assert_eq!(kinds(&q), [[(false, AtomKind::Never)]]);
+        assert!(q.warnings[0].contains("\u{201c}spaceship\u{201d}"), "{q:?}");
+        // One atom each, so alternatives like any other.
+        assert_eq!(
+            kinds(&p("budget | ext:!wav | type:!audio")),
+            [[
+                (false, text("budget")),
+                (true, ext(&["wav"])),
+                (true, AtomKind::Type(vec![Category::Audio])),
+            ]]
+        );
+        // Still being typed: nothing is asked for yet.
+        for typing in [
+            "ext:!",
+            "ext:;",
+            "type:!",
+            "type:audio;",
+            "-ext:",
+            "NOT ext:!",
+        ] {
+            let q = p(&format!("budget {typing}"));
+            let rest = if typing == "type:audio;" { 2 } else { 1 };
+            assert_eq!(q.groups.len(), rest, "{typing}");
+            assert!(q.warnings.is_empty(), "{typing}");
+        }
+    }
+
+    #[test]
+    fn a_value_after_an_exclamation_mark_is_excluded() {
+        assert_eq!(kinds(&p("name:!draft")), [[(true, name("draft"))]]);
+        assert_eq!(kinds(&p("name:!draft")), kinds(&p("-name:draft")));
+        assert_eq!(
+            kinds(&p("path:!node_modules")),
+            kinds(&p("-path:node_modules"))
+        );
+        assert_eq!(kinds(&p("content:!secret")), kinds(&p("-content:secret")));
+        assert_eq!(kinds(&p("size:!empty")), kinds(&p("-size:empty")));
+        assert_eq!(kinds(&p("modified:!today")), kinds(&p("-modified:today")));
+        assert_eq!(kinds(&p("-name:!draft")), [[(false, name("draft"))]]);
+        // In quotes it is a character, and so it is in an expression.
+        assert!(matches!(
+            &p(r#"name:"!draft""#).groups[0].alts[0],
+            Atom { negated: false, kind: AtomKind::Text { text, .. }, .. } if text == "!draft"
+        ));
+        assert!(matches!(
+            &p("regex:!x").groups[0].alts[0],
+            Atom { negated: false, kind: AtomKind::Regex { pattern, .. }, .. } if pattern == "!x"
+        ));
+        // Alone it says nothing yet.
+        for typing in ["name:!", "size:!", "modified:!"] {
+            let q = p(typing);
+            assert!(q.is_empty() && q.warnings.is_empty(), "{typing}");
+        }
+    }
+
+    #[test]
+    fn and_or_not_in_capitals() {
+        assert_eq!(
+            kinds(&p("budget AND 2024")),
+            [[(false, text("budget"))], [(false, text("2024"))]]
+        );
+        assert_eq!(
+            kinds(&p("report NOT draft")),
+            [[(false, text("report"))], [(true, text("draft"))]]
+        );
+        assert_eq!(kinds(&p("report NOT draft")), kinds(&p("report -draft")));
+        assert_eq!(
+            kinds(&p("type:audio AND NOT ext:wav")),
+            kinds(&p("type:audio ext:!wav"))
+        );
+        assert_eq!(
+            kinds(&p("budget OR NOT draft")),
+            [[(false, text("budget")), (true, text("draft"))]]
+        );
+        // Twice is not at all.
+        assert_eq!(kinds(&p("NOT NOT draft")), [[(false, text("draft"))]]);
+        assert_eq!(kinds(&p("NOT -draft")), [[(false, text("draft"))]]);
+        // With nothing after them they are harmless, as `|` is.
+        assert_eq!(kinds(&p("AND budget AND")), [[(false, text("budget"))]]);
+        assert_eq!(kinds(&p("budget NOT")), [[(false, text("budget"))]]);
+        assert!(p("AND").is_empty() && p("NOT").is_empty());
+        // In small letters, and in quotes, they are words.
+        assert_eq!(p("this and that").groups.len(), 3);
+        assert_eq!(kinds(&p("not draft"))[0], [(false, text("not"))]);
+        let q = p(r#"do "NOT" enter"#);
+        assert_eq!(q.groups.len(), 3);
+        assert!(q.atoms().all(|atom| !atom.negated));
+    }
+
+    #[test]
+    fn excluding_what_asks_for_several_things() {
+        // Neither of the names.
+        assert_eq!(
+            groups(&p("-folder:src;lib")),
+            [vec![not(named("src", true))], vec![not(named("lib", true))]]
+        );
+        // Not (src and not lib): not src, or lib after all.
+        assert_eq!(
+            groups(&p("NOT folder:src;!lib")),
+            [[not(named("src", true)), named("lib", true)]]
+        );
+        // Such a word is no alternative, and says so.
+        for (query, word) in [
+            ("budget | folder:src;!lib", "folder:src;!lib"),
+            ("folder:src;!lib | budget", "folder:src;!lib"),
+            ("budget | -folder:src;lib", "folder:src;lib"),
+        ] {
+            let q = p(query);
+            assert_eq!(q.warnings.len(), 1, "{query}");
+            assert!(q.warnings[0].contains(word), "{query}: {:?}", q.warnings);
+            assert!(
+                q.groups
+                    .iter()
+                    .any(|g| g.alts == [Atom::new(AtomKind::Never)]),
+                "{query}"
+            );
+        }
+        // What follows such a word is not its alternative, but the next is
+        // one again.
+        let q = p("folder:src;!lib budget | plan");
+        assert!(q.warnings.is_empty());
+        assert_eq!(q.groups.len(), 3);
+        assert_eq!(q.groups[2].alts.len(), 2);
+        // More names than can be excluded together.
+        let many: Vec<String> = (0..=MAX_NEGATED).map(|i| format!("n{i}")).collect();
+        let q = p(&format!("-folder:{}", many.join(";")));
+        assert_eq!(kinds(&q), [[(false, AtomKind::Never)]]);
+        assert_eq!(q.warnings.len(), 1);
+        assert_eq!(
+            p(&format!("-folder:{}", many[1..].join(";"))).groups.len(),
+            MAX_NEGATED
+        );
+    }
+
+    #[test]
+    fn a_filter_written_apart_from_its_value_is_explained() {
+        for (query, together) in [
+            ("type: audio;video", "type:audio;video"),
+            ("budget ext: pdf plan", "ext:pdf"),
+            ("-ext: tmp", "-ext:tmp"),
+            ("Size: >10mb", "Size:>10mb"),
+            ("content: invoice", "content:invoice"),
+            (r#"content: "net revenue""#, r#"content:"net revenue""#),
+            ("folder: /mnt/video ext:avi", "folder:/mnt/video"),
+            (r"folder: C:\Videos", r"folder:C:\Videos"),
+        ] {
+            let q = p(query);
+            assert_eq!(q.warnings.len(), 1, "{query}: {:?}", q.warnings);
+            assert!(
+                q.warnings[0].ends_with(&format!("between them: {together}")),
+                "{query}: {:?}",
+                q.warnings
+            );
+        }
+        // What is searched for is what it would be without the remark.
+        assert_eq!(kinds(&p("type: video")), [[(false, text("video"))]]);
+        // Nothing to remark on: still being typed, a value that is there,
+        // another filter or an operator next, and `folder:` or `file:`
+        // before a word, which say something alone.
+        for query in [
+            "type:",
+            "budget ext:",
+            "ext: ",
+            "type:video budget",
+            "ext: type:video",
+            "ext: | budget",
+            "ext: NOT budget",
+            "folder: budget",
+            "file: /mnt/video",
+            "file: budget",
+            r#""type:" video"#,
+            "http: video",
+            "12: video",
+        ] {
+            assert_eq!(p(query).warnings, Vec::<String>::new(), "{query}");
+        }
+    }
+
+    #[test]
+    fn folders_that_would_have_to_be_files_are_explained() {
+        for query in [
+            "folder:video ext:avi",
+            "ext:avi folder:video",
+            "folder: size:>1mb",
+            "folder:a;b type:video",
+            "folder: file:",
+            "folder:src file:main",
+        ] {
+            let q = p(query);
+            assert_eq!(q.warnings.len(), 1, "{query}");
+            assert!(q.warnings[0].contains("write its path"), "{query}");
+            assert_eq!(q.contradiction().as_ref(), q.warnings.first(), "{query}");
+        }
+        for query in [
+            "folder:",
+            "folder:video budget",
+            "folder:/mnt/video ext:avi",
+            "folder:video/ ext:avi",
+            "folder:video | ext:avi",
+            "folder:video -ext:avi",
+            "folder:video ext:!avi",
+            "folder:video type:folder",
+            "folder:video modified:today",
+            "-folder:video ext:avi",
+            "type:video ext:avi",
+        ] {
+            assert_eq!(p(query).warnings, Vec::<String>::new(), "{query}");
+        }
     }
 
     #[test]
@@ -1227,6 +1964,19 @@ mod tests {
                 ("plan".to_string(), Scope::Content),
                 ("src".to_string(), Scope::Name),
             ]
+        );
+        // Excluded in any way, a word is not a plain term; nor is a place.
+        assert_eq!(
+            found("tax NOT draft name:!old AND plan folder:/mnt/video NOT"),
+            [any("tax"), any("plan")]
+        );
+        assert_eq!(found("-folder:src NOT -bill"), [any("bill")]);
+        // Of a list, the last name is where the word ends; and one place in
+        // the text is one term, however often the word says it.
+        assert_eq!(found("file:main;lib"), [("lib".to_string(), Scope::Name)]);
+        assert_eq!(
+            found("-folder:a;b;!src"),
+            [("src".to_string(), Scope::Name)]
         );
         // Not a filter: the whole word is text.
         assert_eq!(

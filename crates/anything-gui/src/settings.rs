@@ -1323,8 +1323,9 @@ impl SettingsDialog {
     fn filters_section(&mut self, ui: &mut Ui, palette: &Palette) {
         section_title(ui, "Filters");
         ui.label(small_note(
-            "A filter narrows whatever you search for down to a kind of file. \
-             Choose one from the list next to the search box.",
+            "A filter narrows whatever you search for down to a kind of file, \
+             or to what is in a folder. Choose one from the list next to the \
+             search box.",
             palette.dim,
         ));
         ui.add_space(4.0);
@@ -1438,17 +1439,33 @@ impl SettingsDialog {
             .num_columns(2)
             .spacing([14.0, 2.0])
             .show(ui, |ui| {
+                // Paths as they are written on this system.
+                let (in_folder, in_folders) = if cfg!(windows) {
+                    (r"folder:D:\Video ext:avi", r"folder:~\Music;~\Videos")
+                } else {
+                    ("folder:/mnt/video ext:avi", "folder:~/Music;~/Videos")
+                };
                 for (search, meaning) in [
                     (
                         "type:video",
                         "a kind of file: document, image, audio, video, archive, code, …",
                     ),
+                    ("type:audio;video", "several kinds"),
                     ("ext:mp4;mkv", "only these extensions"),
                     ("ext:sfv;par;par2", "parity and checksum files"),
+                    ("type:audio ext:!wav", "a kind, but not this extension"),
                     ("type:image size:>1mb", "pictures larger than 1 MB"),
                     (
                         "type:document modified:30d",
                         "documents changed in the last 30 days",
+                    ),
+                    (
+                        in_folder,
+                        "only what is in this folder, and in the folders in it",
+                    ),
+                    (
+                        in_folders,
+                        "several folders (~ is your home folder; !~/tmp leaves one out)",
                     ),
                     ("folder:", "folders only"),
                 ] {

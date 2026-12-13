@@ -176,6 +176,84 @@ fn indexes_names_and_contents() {
 }
 
 #[test]
+fn a_folder_is_searched_alone() {
+    let env = env();
+    let engine = open(&env, false);
+    engine.add_root(&root_of(&env)).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    // The path of a folder as it is on this system, in quotes for the
+    // spaces it may have.
+    let folder = |rest: &str| format!("folder:\"{}\"", env.docs.join(rest).display());
+    let (alpha, projects) = (folder("projects/alpha"), folder("projects"));
+
+    // "capacitor" is in the text of two files, both in projects/alpha.
+    assert_eq!(all(&engine, "capacitor"), ["design.md", "main.rs"]);
+    assert_eq!(
+        all(&engine, &format!("capacitor {alpha}")),
+        ["design.md", "main.rs"]
+    );
+    assert_eq!(
+        all(&engine, &format!("capacitor {}", folder("projects/beta"))),
+        Vec::<String>::new()
+    );
+    // What is in a folder: its files, and the folders in it with theirs.
+    assert_eq!(
+        all(&engine, &projects),
+        ["alpha", "beta", "design.md", "main.rs", "report.html"]
+    );
+    assert_eq!(
+        all(&engine, &format!("{projects} ext:rs;html")),
+        ["main.rs", "report.html"]
+    );
+    assert_eq!(
+        all(
+            &engine,
+            &format!("{projects};!{} file:", &alpha["folder:".len()..])
+        ),
+        ["report.html"]
+    );
+    // Several folders, and all but one.
+    assert_eq!(
+        all(
+            &engine,
+            &format!("{alpha};{} file:", &folder("notes")["folder:".len()..])
+        ),
+        ["design.md", "image.png", "main.rs", "todo.txt"]
+    );
+    assert_eq!(
+        all(&engine, &format!("NOT {projects} file:")),
+        ["image.png", "readme.txt", "todo.txt"]
+    );
+    // A folder by the end of its path, wherever it is.
+    assert_eq!(all(&engine, "folder:alpha/ ext:md"), ["design.md"]);
+    assert_eq!(all(&engine, "folder:projects/beta"), ["report.html"]);
+    // Kinds of files next to it.
+    assert_eq!(
+        all(&engine, &format!("{} type:text;image", folder("notes"))),
+        ["image.png", "todo.txt"]
+    );
+    assert_eq!(
+        all(&engine, &format!("{} type:!image", folder("notes"))),
+        ["todo.txt"]
+    );
+    // As a filter under which something is typed.
+    let request = SearchRequest {
+        text: "capacitor | milk".into(),
+        filter: format!("{} ext:!rs", folder("")),
+        ..Default::default()
+    };
+    let results = engine.search(&request, &AtomicBool::new(false)).unwrap();
+    let mut found: Vec<String> = results
+        .hits
+        .iter()
+        .filter_map(|hit| engine.entry(hit.id))
+        .map(|info| info.name)
+        .collect();
+    found.sort();
+    assert_eq!(found, ["design.md", "todo.txt"]);
+}
+
+#[test]
 fn rescans_pick_up_changes() {
     let env = env();
     let engine = open(&env, false);

@@ -163,8 +163,8 @@ enum FiltersAction {
         /// What the filter is called
         name: String,
         /// What it lets through, in the search syntax: `ext:mp4;mkv`,
-        /// `type:image size:>1mb` (see `anything-cli syntax`). Several
-        /// arguments are put together.
+        /// `type:image size:>1mb`, `folder:/mnt/video ext:avi` (see
+        /// `anything-cli syntax`). Several arguments are put together.
         #[arg(required = true, allow_hyphen_values = true)]
         search: Vec<String>,
     },
@@ -212,8 +212,8 @@ struct SearchArgs {
     ///
     /// An argument of several words — quoted in the shell — is searched for
     /// as a phrase, unless it uses search syntax itself: quotes, a filter
-    /// such as `ext:pdf`, `|` or `OR`, an excluded word (`-draft`, `!draft`)
-    /// or a wildcard (`rep*t`, `b?dget`).
+    /// such as `ext:pdf`, `|`, `OR`, `AND` or `NOT`, an excluded word
+    /// (`-draft`, `!draft`) or a wildcard (`rep*t`, `b?dget`).
     #[arg(required_unless_present = "filter")]
     query: Vec<String>,
 
@@ -284,8 +284,11 @@ SEARCH SYNTAX
   \"annual report\"        exact phrase
   budget | forecast      either term (also: budget OR forecast); a filter
                          can be an alternative too: invoice | ext:xlsx
-  report -draft          exclude a term (also: !draft); on the command line
-                         write `--` first: anything-cli search -- report -draft
+  report -draft          exclude a term (also: !draft, NOT draft); on the
+                         command line write `--` first:
+                         anything-cli search -- report -draft
+  report AND 2023        AND may be written between terms; like OR and NOT
+                         it is an operator in capital letters only
   rep*t  b?dget  *.pdf   wildcards: * any characters, ? one character;
                          matched against a whole word or a whole file name
   src/main               a term with a path separator matches the full path
@@ -293,14 +296,28 @@ SEARCH SYNTAX
 FILTERS
 
   ext:pdf  ext:doc;docx          file extension(s)
-  type:document                  kind: folder, document, pdf, spreadsheet,
+  type:document  type:audio;video
+                                 kind(s): folder, document, pdf, spreadsheet,
                                  presentation, text, code, image, audio,
                                  video, archive, executable, ebook
+  ext:!wav  type:!folder         all but these: after a `!`, a value is left
+                                 out (type:audio ext:!wav); so it is in
+                                 name:!draft, size:!empty and the others
   name:invoice                   file name only
   path:projects   in:projects    anywhere in the full path
   content:invoice text:invoice   file contents only
   regex:^IMG_\\d+                 regular expression
   folder:  file:                 only folders / only files
+  folder:src  file:main;lib      only those of them with such a name
+  folder:/mnt/video              only what is in that folder, or in a folder
+                                 inside it: folder:/mnt/video ext:avi
+  folder:~/Music;~/Videos        in one of several folders; after a `!`, a
+  folder:~/Videos;!~/Videos/tmp  folder is left out. `~` is the home folder,
+  folder:projects/atlas          and a path that does not begin at the top
+  folder:\"/mnt/my films\"        is any folder whose path ends that way
+                                 (folder:video/ for every folder named
+                                 video). Quotes keep a path with spaces
+                                 together.
   size:>10mb  size:1kb..5mb      size (also: empty, tiny, small, medium,
                                  large, huge, gigantic)
   modified:today  dm:7d          modification date: today, yesterday,
@@ -1218,8 +1235,8 @@ fn write_marked(
 }
 
 /// Does an argument of several words use search syntax of its own: quotes,
-/// a filter, alternatives (`|`, `OR`), an excluded word (`-draft`, `!draft`)
-/// or a wildcard (`rep*t`, `b?dget`)?
+/// a filter, alternatives (`|`, `OR`), the other operators (`AND`, `NOT`),
+/// an excluded word (`-draft`, `!draft`) or a wildcard (`rep*t`, `b?dget`)?
 fn uses_search_syntax(arg: &str) -> bool {
     // A question mark that ends the argument ends a question; anywhere else
     // it stands for a character.
@@ -1228,7 +1245,7 @@ fn uses_search_syntax(arg: &str) -> bool {
     arg.contains(['"', ':', '|'])
         || before_last.contains('?')
         || arg.split_whitespace().any(|word| {
-            word == "OR"
+            matches!(word, "OR" | "AND" | "NOT")
                 // As the query parser has it: a lone `-` or `!` excludes
                 // nothing, and a lone `*` stands for nothing.
                 || (word.starts_with(['-', '!']) && word.chars().nth(1).is_some())
@@ -1581,9 +1598,12 @@ mod tests {
             build_query(&args(&["quick brown", "-fox"])),
             "\"quick brown\" -fox"
         );
-        // So are `OR` and wildcards.
+        // So are `OR`, `AND`, `NOT` and wildcards.
         for typed in [
             "budget OR invoice",
+            "budget AND invoice",
+            "budget NOT invoice",
+            "NOT invoice",
             "bud* OR inv*",
             "kitchen ren*tion",
             "b?dget 2026",
@@ -1593,14 +1613,17 @@ mod tests {
             assert_eq!(build_query(&args(&[typed])), typed);
         }
         // A hyphen or an exclamation mark anywhere else is punctuation, as
-        // are a lowercase "or", the question mark that ends a question and
-        // an asterisk that stands alone.
+        // are a lowercase "or", "and" or "not", the question mark that ends
+        // a question and an asterisk that stands alone.
         for phrase in [
             "well-known fact",
             "hello world!",
             "this - that",
             "oh ! well",
             "now or never",
+            "now and then",
+            "why not now",
+            "NOTES on ANDES",
             "is it ready?",
             "is it ready? ",
             "five * three",

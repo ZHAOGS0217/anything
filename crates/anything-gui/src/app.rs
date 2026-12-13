@@ -1601,7 +1601,7 @@ impl AnythingApp {
                 "The filter \u{201C}{}\u{201D} is on: {}",
                 filter.name, filter.search
             ),
-            None => "Narrow the search down to a kind of file".to_string(),
+            None => "Narrow the search down to a kind of file, or to a folder".to_string(),
         });
         if edit {
             self.settings.open_filters(&self.engine, &self.desktop);
@@ -2163,7 +2163,13 @@ impl AnythingApp {
             if self.state.whole_word || self.state.match_case || self.state.regex {
                 hints.push("Match case, whole words or regular expression is switched on.");
             }
-            if hints.is_empty() && !filtered {
+            // What the search cannot mean is why it finds nothing: here,
+            // where one looks, and not only in the status bar.
+            let warnings = &set.results.warnings;
+            for warning in warnings {
+                ui.label(RichText::new(warning).color(palette.warning));
+            }
+            if hints.is_empty() && !filtered && warnings.is_empty() {
                 hints.push("Try fewer or shorter words.");
             }
             for hint in hints {
