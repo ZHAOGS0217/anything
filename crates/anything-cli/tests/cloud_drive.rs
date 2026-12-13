@@ -79,7 +79,12 @@ struct Drive {
 impl Drive {
     fn make() -> Drive {
         let tmp = tempfile::tempdir().unwrap();
-        let image = tmp.path().join("drive.vhd");
+        // Written the long way, and without the `\\?\` that Windows puts
+        // in front: the disk is detached by the name it was attached
+        // under.
+        let base = tmp.path().canonicalize().unwrap();
+        let base = base.to_str().unwrap();
+        let image = Path::new(base.strip_prefix(r"\\?\").unwrap_or(base)).join("drive.vhd");
         let letter = ('D'..='Z')
             .rev()
             .find(|letter| !Path::new(&format!("{letter}:\\")).exists())
@@ -157,6 +162,20 @@ impl Drop for Drive {
                 "detach vdisk".to_string(),
             ],
         );
+        let detached = detached.or_else(|why| {
+            // Another way to the same end.
+            let command = format!("Dismount-DiskImage -ImagePath '{}'", self.image.display());
+            let output = Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("{why}\npowershell cannot be run: {e}"))?;
+            if output.status.success() {
+                Ok(String::new())
+            } else {
+                Err(format!("{why}\n{}", said(&output)))
+            }
+        });
         step(&match detached {
             Ok(_) => "the disk is detached".to_string(),
             Err(why) => format!("the disk is still attached: {why}"),
