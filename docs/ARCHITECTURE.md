@@ -619,7 +619,12 @@ searching, nothing sent anywhere.
 - **Elsewhere.** `extract_document` and `PageViewer::view` refuse a file
   whose contents would come to stay (`cloud::stays_when_read`): a file can
   go online between being listed and being read. The first two lanes hand
-  such a file over to the third instead of calling it unreadable. The
+  such a file over to the third instead of calling it unreadable, and
+  they ask before they read (`not_here`), about any file that is kept
+  online, also where reading would leave nothing behind: an index made
+  before a drive was known for cloud storage has its files down as files
+  of a disk until the drive is listed again, and reading them meanwhile
+  would download them. The
   preview shows the stored text and draws no pages of a file that is
   online.
 - **Listing** (`walk.rs`). Placeholders are listed from the disk, like any
