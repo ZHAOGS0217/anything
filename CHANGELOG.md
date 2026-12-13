@@ -1,5 +1,38 @@
 # What changed
 
+## 0.8.1
+
+Two things about [cloud folders](README.md#cloud-folders) on Windows.
+
+- **The folder of OneDrive was left out when the folder above it was
+  indexed** — which is how it is indexed as a rule: it is in the home
+  folder. Nothing in it was found, by name or otherwise. Windows marks
+  the folder of a cloud provider the way it marks links, and Anything,
+  which does not follow links, took it for one. (Indexing the OneDrive
+  folder by itself worked, which is what the tests did.) Now only what
+  really stands for a folder elsewhere — a symbolic link, a junction — is
+  not followed. Rescan (`F5`) or restart, and the files are there: found
+  by name at once, and read as the setting for files kept online says.
+- **The drive that Google Drive for desktop streams to (`G:`) was read
+  like a disk**, which had Google Drive download every file on it; no
+  file there counted as kept online. Google Drive marks nothing: a file
+  on that drive looks like a file on a disk until somebody opens it. The
+  drive itself is recognised now — by its label, and by where Google
+  Drive's settings say it is mounted, a letter or a folder — and every
+  file on it counts as kept online: found by name, and read only with
+  **Read the contents of files that cloud storage keeps online**, one at
+  a time, through a copy that is deleted afterwards.
+  - The drive is listed after everything on the computer, like a cloud
+    drive that is mounted on Linux, and **Settings → Folders** and
+    `anything-cli cloud` offer it whatever its folders are called (it was
+    looked for by a folder named *My Drive*, which is *Meine Ablage* in
+    German).
+  - What was read of its files by an earlier version stays searchable.
+    What Google Drive keeps on the computer of a file that was read is
+    its own business; it looks after the size of its cache itself.
+  - A folder that Google Drive mirrors is a folder like any other, as
+    before.
+
 ## 0.8.0
 
 - **Searching in a folder.** `folder:` with a path after it lets through

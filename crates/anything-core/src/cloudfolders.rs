@@ -9,7 +9,10 @@
 //! drive of its own); on Linux they are wherever somebody mounted them.
 //!
 //! Nothing here asks a provider anything: folders are looked for where
-//! the providers are known to put them.
+//! the providers are known to put them, and a drive of its own is told
+//! by what the system says of the volume ([`stream_volume_name`]) and by
+//! where its program has written down that it mounts it
+//! ([`mount_points`]).
 
 use std::path::{Path, PathBuf};
 
@@ -32,7 +35,7 @@ pub fn folders() -> Vec<CloudFolder> {
     #[cfg(windows)]
     {
         let variable = |name: &str| std::env::var_os(name).map(PathBuf::from);
-        found.extend(on_windows(home.as_deref(), &variable, &fixed_drives()));
+        found.extend(on_windows(home.as_deref(), &variable, &stream_drives()));
     }
     #[cfg(target_os = "linux")]
     {
@@ -109,12 +112,12 @@ fn on_a_mac(home: &Path) -> Vec<CloudFolder> {
 
 /// OneDrive says where it is in the environment; the others are in the
 /// home folder under their names, and Google Drive is, unless it was told
-/// to mirror, a drive of its own with "My Drive" in it.
+/// to mirror, a drive of its own (`drives`, see [`stream_drives`]).
 #[cfg(any(windows, test))]
 fn on_windows(
     home: Option<&Path>,
     variable: &dyn Fn(&str) -> Option<PathBuf>,
-    drives: &[PathBuf],
+    drives: &[CloudFolder],
 ) -> Vec<CloudFolder> {
     let mut found = Vec::new();
     for name in ["OneDriveConsumer", "OneDriveCommercial", "OneDrive"] {
@@ -131,9 +134,7 @@ fn on_windows(
         }
     }
     for drive in drives {
-        if drive.join("My Drive").is_dir() {
-            found.extend(folder("Google Drive", drive.clone()));
-        }
+        found.extend(folder(drive.name.clone(), drive.path.clone()));
     }
     if let Some(home) = home {
         for (name, place) in [
@@ -150,27 +151,244 @@ fn on_windows(
     found
 }
 
-/// The drives that are disks of this computer, as far as Windows is
-/// concerned: Google Drive shows itself as one.
+/// Is a volume with this label and file system the drive that Google
+/// Drive for desktop shows what it streams on, and what is it called for
+/// people?
+///
+/// Nothing about a file on that drive says that its contents are
+/// elsewhere: no attribute, no placeholder. The volume is all there is to
+/// go by, and Google Drive makes it look like a disk of the computer with
+/// a FAT32 file system, labelled "Google Drive" — "me@example.com - Google
+/// Drive" for each account where there are several, and "Google Drive
+/// File Stream" in the versions of years ago. (What is in it is no help:
+/// "My Drive" is "Meine Ablage" in German.)
+#[cfg(any(windows, test))]
+pub(crate) fn stream_volume_name(label: &str, file_system: &str) -> Option<String> {
+    const PLAIN: &str = "Google Drive";
+    const SEVERAL: &str = " - Google Drive";
+    if !file_system.eq_ignore_ascii_case("FAT32") {
+        return None;
+    }
+    let label = label.trim();
+    if label.eq_ignore_ascii_case(PLAIN) || label.eq_ignore_ascii_case("Google Drive File Stream") {
+        return Some(PLAIN.to_string());
+    }
+    let split = label.len().checked_sub(SEVERAL.len())?;
+    let (account, rest) = (label.get(..split)?, label.get(split..)?);
+    (rest.eq_ignore_ascii_case(SEVERAL) && !account.trim().is_empty())
+        .then(|| format!("{PLAIN} ({})", account.trim()))
+}
+
+/// Where Google Drive for desktop mounts what it streams, as its settings
+/// say (the value `PerAccountPreferences` under
+/// `HKCU\Software\Google\DriveFS`): one place for each account, a drive
+/// letter by itself ("G") or the path of a folder.
+///
+/// `{"per_account_preferences":[{"key":"1234","value":{"mount_point_path":"G"}}]}`
+#[cfg(any(windows, test))]
+pub(crate) fn mount_points(preferences: &str) -> Vec<String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(preferences) else {
+        return Vec::new();
+    };
+    value["per_account_preferences"]
+        .as_array()
+        .map(|accounts| {
+            accounts
+                .iter()
+                .filter_map(|account| account["value"]["mount_point_path"].as_str())
+                .map(|path| path.trim().to_string())
+                .filter(|path| !path.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The folder a mount point of [`mount_points`] stands for: "G" and "G:"
+/// are the drive `G:\`, anything else is the path of a folder.
+#[cfg(any(windows, test))]
+pub(crate) fn mount_root(mount: &str) -> Option<String> {
+    let mount = mount.trim();
+    let mut chars = mount.chars();
+    let first = chars.next()?;
+    let rest = chars.as_str();
+    if first.is_ascii_alphabetic() && matches!(rest, "" | ":" | ":\\" | ":/") {
+        return Some(format!("{}:\\", first.to_ascii_uppercase()));
+    }
+    // A folder, with the drive it is on.
+    let absolute = first.is_ascii_alphabetic()
+        && (rest.starts_with(":\\") || rest.starts_with(":/"))
+        && rest.len() > 2;
+    absolute.then(|| mount.trim_end_matches(['\\', '/']).replace('/', "\\"))
+}
+
+/// Is `path` the folder `root` of a drive of its own, or something in
+/// it? As Windows writes paths: with either separator, the way the
+/// program was given them or with `\\?\` in front, and whatever the case
+/// of the letters (of those of the alphabet of English, which is what
+/// drive letters are).
+#[cfg(any(windows, test))]
+pub(crate) fn is_within_drive(path: &str, root: &str) -> bool {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path).as_bytes();
+    let root = root.as_bytes();
+    let root = match root {
+        [start @ .., b'\\' | b'/'] => start,
+        whole => whole,
+    };
+    let same = |a: &u8, b: &u8| {
+        a.eq_ignore_ascii_case(b) || (matches!(a, b'\\' | b'/') && matches!(b, b'\\' | b'/'))
+    };
+    path.len() >= root.len()
+        && path.iter().zip(root).all(|(a, b)| same(a, b))
+        && matches!(path.get(root.len()), None | Some(b'\\' | b'/'))
+}
+
+/// The bit of the drive letter a path begins with, as Windows counts the
+/// drives there are: 1 for `A:`, 2 for `B:`, 4 for `C:`.
+#[cfg(any(windows, test))]
+pub(crate) fn drive_bit(path: &str) -> Option<u32> {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path).as_bytes();
+    match path {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => {
+            Some(1 << (letter.to_ascii_uppercase() - b'A'))
+        }
+        _ => None,
+    }
+}
+
+/// The drives that cloud storage shows what it streams on: Google Drive
+/// for desktop, whose drive is told by its label, and whatever place its
+/// settings name (which is where a drive with a label of another kind, or
+/// one that is mounted as a folder, is found).
 #[cfg(windows)]
-fn fixed_drives() -> Vec<PathBuf> {
+pub(crate) fn stream_drives() -> Vec<CloudFolder> {
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
     const DRIVE_FIXED: u32 = 3;
+    const DRIVE_RAMDISK: u32 = 6;
+    let mut found = Vec::new();
     // SAFETY: no arguments.
     let present = unsafe { GetLogicalDrives() };
-    let mut drives = Vec::new();
-    // Not the one Windows is on, nor A: and B:.
-    for letter in b'D'..=b'Z' {
+    // Not A: and B:, and not what would have to be waited for: network
+    // drives, and readers with nothing in them.
+    for letter in b'C'..=b'Z' {
         if present & (1 << (letter - b'A')) == 0 {
             continue;
         }
-        let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+        let root = format!("{}:\\", letter as char);
+        let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
         // SAFETY: a NUL-terminated string.
-        if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED {
-            drives.push(PathBuf::from(format!("{}:\\", letter as char)));
+        let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        if kind != DRIVE_FIXED && kind != DRIVE_RAMDISK {
+            continue;
+        }
+        let name = volume_of(&root).and_then(|(label, system)| stream_volume_name(&label, &system));
+        if let Some(name) = name {
+            found.push(CloudFolder {
+                name,
+                path: PathBuf::from(root),
+            });
         }
     }
-    drives
+    // What the settings name, whatever Windows takes the drive for, as
+    // long as something of the kind is there.
+    for root in drive_settings()
+        .iter()
+        .flat_map(|preferences| mount_points(preferences))
+        .filter_map(|mount| mount_root(&mount))
+    {
+        let known = found.iter().any(|drive| {
+            drive
+                .path
+                .to_str()
+                .is_some_and(|path| is_within_drive(&root, path))
+        });
+        let volume = format!("{}\\", root.trim_end_matches('\\'));
+        let streams =
+            volume_of(&volume).is_some_and(|(_, system)| system.eq_ignore_ascii_case("FAT32"));
+        if !known && streams {
+            found.push(CloudFolder {
+                name: "Google Drive".to_string(),
+                path: PathBuf::from(root),
+            });
+        }
+    }
+    found
+}
+
+/// The label and the file system of the volume whose root (or the folder
+/// it is mounted as) is `root`, which ends with a backslash.
+#[cfg(windows)]
+fn volume_of(root: &str) -> Option<(String, String)> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    let root: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+    let mut label = [0u16; 262];
+    let mut system = [0u16; 262];
+    // SAFETY: a NUL-terminated path, and two buffers of the lengths that
+    // are told; nothing else is asked for.
+    let known = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            label.as_mut_ptr(),
+            label.len() as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            system.as_mut_ptr(),
+            system.len() as u32,
+        )
+    };
+    let text = |units: &[u16]| {
+        let length = units.iter().position(|&unit| unit == 0).unwrap_or(0);
+        String::from_utf16_lossy(&units[..length])
+    };
+    (known != 0).then(|| (text(&label), text(&system)))
+}
+
+/// What Google Drive for desktop has written down about its accounts, if
+/// it is installed for this user.
+#[cfg(windows)]
+fn drive_settings() -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let key: Vec<u16> = "Software\\Google\\DriveFS\0".encode_utf16().collect();
+    let value: Vec<u16> = "PerAccountPreferences\0".encode_utf16().collect();
+    let mut bytes = 0u32;
+    // SAFETY: NUL-terminated names; without a buffer, the size is told.
+    let sized = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    // A megabyte of settings is none of Google Drive's.
+    if sized != 0 || bytes == 0 || bytes > 1 << 20 {
+        return None;
+    }
+    let mut text = vec![0u16; (bytes as usize).div_ceil(2)];
+    let mut bytes = (text.len() * 2) as u32;
+    // SAFETY: as above, with a buffer of the size that is told.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            text.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    let length = text
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(text.len());
+    Some(String::from_utf16_lossy(&text[..length]))
 }
 
 /// Cloud drives that are mounted, and the folders of the clients that
@@ -334,20 +552,122 @@ mod tests {
             "OneDriveCommercial" => Some(work.clone()),
             _ => None,
         };
-        let found = distinct(on_windows(
-            Some(&home),
-            &variable,
-            &[other.clone(), drive.clone()],
-        ));
+        let streamed = CloudFolder {
+            name: "Google Drive (me@example.com)".into(),
+            path: drive.clone(),
+        };
+        let unplugged = CloudFolder {
+            name: "Google Drive".into(),
+            path: tmp.path().join("h"),
+        };
+        let found = distinct(on_windows(Some(&home), &variable, &[streamed, unplugged]));
         assert_eq!(
             names(&found),
-            ["OneDrive", "OneDrive - Contoso", "Google Drive", "Dropbox"]
+            [
+                "OneDrive",
+                "OneDrive - Contoso",
+                "Google Drive (me@example.com)",
+                "Dropbox"
+            ]
         );
         assert_eq!(found[2].path, drive);
 
         // A variable that names a folder which is not there.
         let gone = |_: &str| Some(tmp.path().join("nowhere"));
         assert!(on_windows(None, &gone, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_drive_of_google_drive_is_told_by_its_volume() {
+        let name = |label: &str, system: &str| stream_volume_name(label, system);
+        assert_eq!(
+            name("Google Drive", "FAT32").as_deref(),
+            Some("Google Drive")
+        );
+        assert_eq!(
+            name("google drive ", "fat32").as_deref(),
+            Some("Google Drive")
+        );
+        assert_eq!(
+            name("Google Drive File Stream", "FAT32").as_deref(),
+            Some("Google Drive")
+        );
+        // One drive for each account, where there are several.
+        assert_eq!(
+            name("me@example.com - Google Drive", "FAT32").as_deref(),
+            Some("Google Drive (me@example.com)")
+        );
+        assert_eq!(
+            name("Zoë@example.com - Google Drive", "FAT32").as_deref(),
+            Some("Google Drive (Zoë@example.com)")
+        );
+        // A folder that Google Drive mirrors is on a disk like any other,
+        // and so is a disk that somebody gave the name.
+        assert_eq!(name("Google Drive", "NTFS"), None);
+        assert_eq!(name("Google Drive", "exFAT"), None);
+        assert_eq!(name("STICK", "FAT32"), None);
+        assert_eq!(name("", "FAT32"), None);
+        assert_eq!(name(" - Google Drive", "FAT32"), None);
+        assert_eq!(name("My Google Drive", "FAT32"), None);
+        assert_eq!(name("é", "FAT32"), None);
+    }
+
+    #[test]
+    fn where_google_drive_says_it_mounts() {
+        let settings = r#"{"per_account_preferences":[
+            {"key":"1234","value":{"mount_point_path":"G"}},
+            {"key":"5678","value":{"mount_point_path":"C:\\Users\\me\\Drive\\"}},
+            {"key":"9","value":{"mount_point_path":" "}},
+            {"key":"10","value":{}},
+            {"key":"11"}]}"#;
+        assert_eq!(mount_points(settings), ["G", r"C:\Users\me\Drive\"]);
+        assert!(mount_points("").is_empty());
+        assert!(mount_points("{}").is_empty());
+        assert!(mount_points(r#"{"per_account_preferences":7}"#).is_empty());
+        assert!(mount_points("not what was expected").is_empty());
+
+        assert_eq!(mount_root("G").as_deref(), Some(r"G:\"));
+        assert_eq!(mount_root("g:").as_deref(), Some(r"G:\"));
+        assert_eq!(mount_root(r"H:\").as_deref(), Some(r"H:\"));
+        assert_eq!(
+            mount_root(r"C:\Users\me\Drive\").as_deref(),
+            Some(r"C:\Users\me\Drive")
+        );
+        assert_eq!(
+            mount_root("C:/Users/me/Drive").as_deref(),
+            Some(r"C:\Users\me\Drive")
+        );
+        assert_eq!(mount_root(""), None);
+        assert_eq!(mount_root("Drive"), None);
+        assert_eq!(mount_root(r"\\server\share"), None);
+        assert_eq!(mount_root("ä"), None);
+    }
+
+    #[test]
+    fn what_is_on_a_drive_of_its_own() {
+        assert!(is_within_drive(r"G:\", r"G:\"));
+        assert!(is_within_drive("G:", r"G:\"));
+        assert!(is_within_drive(r"G:\My Drive\Reports\2024.xlsx", r"G:\"));
+        assert!(is_within_drive(r"g:\Meine Ablage\Bericht.docx", r"G:\"));
+        assert!(is_within_drive("G:/My Drive/a.txt", r"G:\"));
+        assert!(is_within_drive(r"\\?\G:\My Drive\a.txt", r"G:\"));
+        assert!(!is_within_drive(r"C:\Users\me\a.txt", r"G:\"));
+        assert!(!is_within_drive(r"C:\G:\a.txt", r"G:\"));
+        assert!(!is_within_drive("", r"G:\"));
+        assert!(!is_within_drive("G", r"G:\"));
+        assert_eq!(drive_bit(r"A:\"), Some(1));
+        assert_eq!(drive_bit(r"g:\My Drive"), Some(1 << 6));
+        assert_eq!(drive_bit(r"\\?\Z:\a"), Some(1 << 25));
+        assert_eq!(drive_bit(r"\\server\share\a"), None);
+        assert_eq!(drive_bit("G"), None);
+        assert_eq!(drive_bit("ä:"), None);
+        // Mounted as a folder.
+        let folder = r"C:\Users\me\Drive";
+        assert!(is_within_drive(r"C:\Users\me\Drive", folder));
+        assert!(is_within_drive(r"c:\users\ME\drive\My Drive\a.txt", folder));
+        assert!(!is_within_drive(r"C:\Users\me\Drive2\a.txt", folder));
+        assert!(!is_within_drive(r"C:\Users\me", folder));
+        assert!(!is_within_drive(r"C:\Users\me\Drivé", folder));
     }
 
     #[test]

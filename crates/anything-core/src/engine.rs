@@ -1428,13 +1428,24 @@ struct Coordinator {
     was_busy: bool,
 }
 
-fn spawn_pool(threads: usize, worker_exe: Option<PathBuf>) -> Pool {
+/// What a lane that reads what is on the computer answers for a file
+/// that is kept online, it turns out: listed before it went there, or
+/// before anybody knew that its drive is cloud storage. Reading it would
+/// fetch it; it is the third lane's (see [`Indexer::went_online`]).
+fn not_here(cloud: &dyn CloudFiles, job: &Job) -> Option<ExtractError> {
+    std::fs::symlink_metadata(&job.path)
+        .is_ok_and(|metadata| metadata.is_file() && cloud.is_online(&job.path, &metadata))
+        .then(|| io::Error::other("the contents are not on this computer").into())
+}
+
+fn spawn_pool(threads: usize, worker_exe: Option<PathBuf>, cloud: Arc<dyn CloudFiles>) -> Pool {
     let (job_tx, job_rx) = bounded::<Job>(threads * 2);
     let (result_tx, result_rx) = bounded::<JobResult>(threads * 2);
     for i in 0..threads {
         let job_rx = job_rx.clone();
         let result_tx = result_tx.clone();
         let exe = worker_exe.clone();
+        let cloud = cloud.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("extract-{i}"))
             // Room for in-process parsing of deeply nested documents.
@@ -1443,9 +1454,10 @@ fn spawn_pool(threads: usize, worker_exe: Option<PathBuf>) -> Pool {
                 let mut extractor = Extractor::new(exe);
                 let options = ExtractOptions::default();
                 for job in job_rx {
-                    let outcome = Outcome::Text(
-                        extractor.extract_document(&job.path, job.kind, &options, job.size),
-                    );
+                    let outcome = Outcome::Text(match not_here(cloud.as_ref(), &job) {
+                        Some(online) => Err(online),
+                        None => extractor.extract_document(&job.path, job.kind, &options, job.size),
+                    });
                     if result_tx.send(JobResult { job, outcome }).is_err() {
                         break;
                     }
@@ -1462,7 +1474,12 @@ fn spawn_pool(threads: usize, worker_exe: Option<PathBuf>) -> Pool {
     }
 }
 
-fn spawn_readers(threads: usize, worker_exe: Option<PathBuf>, reader: Arc<Reader>) -> ReaderPool {
+fn spawn_readers(
+    threads: usize,
+    worker_exe: Option<PathBuf>,
+    reader: Arc<Reader>,
+    cloud: Arc<dyn CloudFiles>,
+) -> ReaderPool {
     // Hardly any buffer: what waits in it can no longer be overtaken by a
     // newer document.
     let (job_tx, job_rx) = bounded::<Job>(1);
@@ -1472,6 +1489,7 @@ fn spawn_readers(threads: usize, worker_exe: Option<PathBuf>, reader: Arc<Reader
         let result_tx = result_tx.clone();
         let exe = worker_exe.clone();
         let reader = reader.clone();
+        let cloud = cloud.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("read-{i}"))
             // Room for drawing pages in-process.
@@ -1481,6 +1499,8 @@ fn spawn_readers(threads: usize, worker_exe: Option<PathBuf>, reader: Arc<Reader
                 for job in job_rx {
                     let outcome = if reader.called_off.load(Ordering::Relaxed) {
                         Outcome::CalledOff
+                    } else if let Some(online) = not_here(cloud.as_ref(), &job) {
+                        Outcome::Read(Err(online))
                     } else {
                         read_document(&reader, &mut extractor, &job)
                     };
@@ -1686,7 +1706,7 @@ fn spawn_fetchers(
 /// Is there room for a file of `size` bytes to be fetched: for its copy,
 /// and for the file itself where reading brings it to its folder?
 fn room_for(fetcher: &Fetcher, job: &Job) -> Result<(), FetchError> {
-    let in_place = fetcher.cloud.fetches_in_place();
+    let in_place = fetcher.cloud.fetches_in_place(&job.path);
     // The copy and the file may well be on the same disk.
     let needed = FETCH_RESERVE.saturating_add(if in_place {
         job.size.saturating_mul(2)
@@ -2240,7 +2260,11 @@ impl Coordinator {
             self.stop_pool();
         } else if self.pool.as_ref().is_none_or(|p| p.threads != threads) {
             self.stop_pool();
-            self.pool = Some(spawn_pool(threads, self.worker_exe.clone()));
+            self.pool = Some(spawn_pool(
+                threads,
+                self.worker_exe.clone(),
+                self.cloud.clone(),
+            ));
             self.need_refill = true;
         }
         self.setup_recognition();
@@ -2457,7 +2481,12 @@ impl Coordinator {
             called_off: AtomicBool::new(false),
             progress: self.progress.clone(),
         });
-        self.readers = Some(spawn_readers(threads, self.worker_exe.clone(), reader));
+        self.readers = Some(spawn_readers(
+            threads,
+            self.worker_exe.clone(),
+            reader,
+            self.cloud.clone(),
+        ));
         self.need_reading_refill = true;
         // Scans that are kept online have somebody to read them now.
         self.need_fetch_refill = true;

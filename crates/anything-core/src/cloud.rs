@@ -29,6 +29,15 @@
 //!   where that is not to be had, by marking the file as not needed here
 //!   (what `attrib +U` and "Free up space" in the Explorer do), which
 //!   the provider acts on a moment later.
+//!
+//!   Google Drive for desktop does not go through that filter. What it
+//!   streams is on a drive of its own (`G:`), and nothing about a file
+//!   there says where its contents are: they are fetched when the file is
+//!   read, into a cache that Google Drive looks after. So every file on
+//!   such a drive counts as kept online, as on a mount of Linux; the
+//!   drive is told by its volume (see [`crate::cloudfolders`]), and
+//!   reading through it leaves nothing behind that would be this
+//!   program's to give back.
 //! - **macOS.** Dataless files (`SF_DATALESS`): iCloud Drive and every
 //!   provider under `~/Library/CloudStorage`. Reading materialises the
 //!   file; it is evicted afterwards (`evictUbiquitousItemAtURL`, what
@@ -101,9 +110,10 @@ pub trait CloudFiles: Send + Sync + fmt::Debug {
     /// online as it was before.
     fn release(&self, path: &Path) -> io::Result<Released>;
 
-    /// Does reading bring the contents to the folder the file is in, so
-    /// that there has to be room for them?
-    fn fetches_in_place(&self) -> bool {
+    /// Does reading this file, which is kept online, bring its contents
+    /// to the folder it is in, so that there has to be room for them, and
+    /// so that they stay until they are given back?
+    fn fetches_in_place(&self, _path: &Path) -> bool {
         true
     }
 
@@ -454,7 +464,7 @@ pub fn system() -> Arc<dyn CloudFiles> {
 /// been moved out since it was listed.
 pub fn stays_when_read(path: &Path) -> bool {
     let files = system();
-    files.fetches_in_place()
+    files.fetches_in_place(path)
         && std::fs::symlink_metadata(path).is_ok_and(|metadata| files.is_online(path, &metadata))
 }
 
@@ -463,6 +473,8 @@ pub fn stays_when_read(path: &Path) -> bool {
 pub struct System {
     #[cfg(target_os = "linux")]
     mounts: sys::Mounts,
+    #[cfg(windows)]
+    drives: sys::Drives,
 }
 
 impl CloudFiles for System {
@@ -472,7 +484,11 @@ impl CloudFiles for System {
             let _ = path;
             self.mounts.holds(metadata)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            sys::is_online(metadata) || (metadata.is_file() && self.drives.reach(path))
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = path;
             sys::is_online(metadata)
@@ -495,13 +511,25 @@ impl CloudFiles for System {
         sys::prepare_thread();
     }
 
-    fn fetches_in_place(&self) -> bool {
-        sys::FETCHES_IN_PLACE
+    fn fetches_in_place(&self, path: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            // What is read through a drive of its own is where the
+            // drive's program keeps it.
+            !self.drives.reach(path)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            sys::FETCHES_IN_PLACE
+        }
     }
 
     fn refresh(&self) {
         #[cfg(target_os = "linux")]
         self.mounts.refresh();
+        #[cfg(windows)]
+        self.drives.refresh();
     }
 
     fn is_far(&self, dir: &Path) -> bool {
@@ -509,7 +537,13 @@ impl CloudFiles for System {
         {
             self.mounts.reach(dir)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            // Placeholders are listed from the disk; a drive of its own
+            // is listed by the program that shows it.
+            self.drives.reach(dir)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             // Placeholders are listed from the disk.
             let _ = dir;
@@ -527,15 +561,97 @@ mod sys {
     use std::path::Path;
     use std::sync::OnceLock;
 
+    use std::time::{Duration, Instant};
+
     use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, SetFileAttributesW};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetLogicalDrives, SetFileAttributesW,
+    };
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
 
     use super::Released;
 
-    pub const FETCHES_IN_PLACE: bool = true;
+    /// The list of drives is made again when it is this old and somebody
+    /// asks.
+    const FRESH: Duration = Duration::from_secs(10);
+    /// And when it is this old and somebody asks about a drive letter
+    /// that was not there when it was made.
+    const FRESH_FOR_A_NEW_DRIVE: Duration = Duration::from_secs(1);
+
+    /// The drives on which cloud storage shows what it streams (Google
+    /// Drive for desktop): where they are. Every file on one of them is
+    /// kept online, as far as anybody can tell.
+    #[derive(Debug, Default)]
+    pub struct Drives {
+        known: parking_lot::RwLock<Option<Known>>,
+    }
+
+    #[derive(Debug)]
+    struct Known {
+        made: Instant,
+        /// The drive letters there were, a bit for each.
+        letters: u32,
+        roots: Vec<String>,
+    }
+
+    impl Drives {
+        /// Is the file or folder on one of them, going by where it is?
+        pub fn reach(&self, path: &Path) -> bool {
+            let Some(path) = path.to_str() else {
+                return false;
+            };
+            let question = |known: &Known| {
+                known
+                    .roots
+                    .iter()
+                    .any(|root| crate::cloudfolders::is_within_drive(path, root))
+            };
+            if let Some(known) = &*self.known.read() {
+                // A drive that came since the list was made is looked at
+                // before anything on it is taken for a file of a disk:
+                // Google Drive may well start after this program does.
+                let new_drive = crate::cloudfolders::drive_bit(path)
+                    .is_some_and(|bit| known.letters & bit == 0);
+                if !new_drive || known.made.elapsed() < FRESH_FOR_A_NEW_DRIVE {
+                    return question(known);
+                }
+            }
+            self.look();
+            self.known.read().as_ref().is_some_and(question)
+        }
+
+        pub fn refresh(&self) {
+            let fresh = self
+                .known
+                .read()
+                .as_ref()
+                .is_some_and(|known| known.made.elapsed() < FRESH);
+            if !fresh {
+                self.look();
+            }
+        }
+
+        fn look(&self) {
+            // SAFETY: no arguments.
+            let letters = unsafe { GetLogicalDrives() };
+            let roots: Vec<String> = crate::cloudfolders::stream_drives()
+                .into_iter()
+                .filter_map(|drive| drive.path.to_str().map(str::to_string))
+                .collect();
+            let mut known = self.known.write();
+            let before = known.as_ref().map_or(&[][..], |known| &known.roots);
+            if before != roots {
+                log::info!("drives of cloud storage: {roots:?}");
+            }
+            *known = Some(Known {
+                made: Instant::now(),
+                letters,
+                roots,
+            });
+        }
+    }
 
     const ATTRIBUTE_OFFLINE: u32 = 0x1000;
     const ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
