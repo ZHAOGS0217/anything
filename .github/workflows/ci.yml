@@ -124,6 +124,11 @@ jobs:
           # The test that is a cloud provider registers a folder with the
           # cloud files filter of Windows, which the Windows machines have.
           ANYTHING_REQUIRE_CLOUD_FILES: ${{ runner.os == 'Windows' && '1' || '' }}
+          # The test of a drive that Google Drive streams to makes a disk
+          # in a file, which takes an administrator, and writes what Google
+          # Drive would into the settings of whoever runs it: for machines
+          # that are made for one run, and have no Google Drive.
+          ANYTHING_TEST_CLOUD_DRIVE: ${{ runner.os == 'Windows' && '1' || '' }}
           # Asking for the newest version goes over the network and is
           # believed by the certificates that the system trusts, which only
           # a real system can show to work.

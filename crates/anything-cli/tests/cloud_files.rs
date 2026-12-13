@@ -623,6 +623,72 @@ fn placeholders_are_found_by_name_then_read_and_given_back() {
     assert_eq!(provider.names("wombat"), ["report.txt"]);
 }
 
+/// The folder of OneDrive is in the home folder, and it is the home
+/// folder that is indexed. Whoever lists the folder a cloud folder is in
+/// is shown that the cloud folder is a reparse point, which is otherwise
+/// kept from programs that are no part of Windows; it is a folder all the
+/// same, and what is in it is found.
+#[test]
+fn a_cloud_folder_is_gone_into_from_the_folder_it_is_in() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(provider) = Provider::start(true) else {
+        return;
+    };
+    let report = provider.placeholder("report.txt", Some(b"the wombat objected to the budget\n"));
+    provider.placeholder("Projects", None);
+    let long = provider.placeholder("Projects/long.txt", Some(&long_text("numbat")));
+    let here = provider.root.join("here.txt");
+    std::fs::write(&here, "the bilby left early\n").unwrap();
+    // And a file next to the cloud folder.
+    let above = provider.root.parent().unwrap().to_path_buf();
+    std::fs::write(above.join("beside.txt"), "the quokka stayed behind\n").unwrap();
+    for entry in std::fs::read_dir(&above).unwrap().flatten() {
+        step(&format!(
+            "{} as its folder lists it to the provider: attributes 0x{:08X}",
+            entry.file_name().to_string_lossy(),
+            entry.metadata().unwrap().file_attributes()
+        ));
+    }
+
+    // The folder above, not the cloud folder itself.
+    let (_, log) = provider.ok(&["index", above.to_str().unwrap()]);
+    let said = format!("{log}\nrequests: {:?}", provider.requests());
+    assert_eq!(provider.names("beside"), ["beside.txt"], "{said}");
+    assert_eq!(provider.names("report"), ["report.txt"], "{said}");
+    assert_eq!(provider.names("long.txt"), ["long.txt"], "{said}");
+    assert_eq!(provider.names("bilby"), ["here.txt"], "{said}");
+    assert_eq!(provider.names("quokka"), ["beside.txt"], "{said}");
+    // What is kept online is known to be, and nothing was fetched.
+    assert!(provider.names("wombat").is_empty(), "{said}");
+    assert_eq!(provider.requests(), [], "listing fetched something");
+    let (json, _) = provider.ok(&["search", "--json", "report.txt"]);
+    assert!(json.contains(r#""online":true"#), "{json}");
+    let (status, _) = provider.ok(&["cloud"]);
+    assert!(
+        status.contains("2 files, contents of 2 not read"),
+        "{status}"
+    );
+
+    // And read like those of a cloud folder that is indexed by itself.
+    let (summary, log) = provider.ok(&["cloud", "on"]);
+    let said = format!("{summary}\n{log}\nrequests: {:?}", provider.requests());
+    assert_eq!(provider.names("wombat"), ["report.txt"], "{said}");
+    assert_eq!(provider.names("numbat"), ["long.txt"], "{said}");
+    assert_eq!(
+        provider.fetched(),
+        ["Projects/long.txt", "report.txt"],
+        "{said}"
+    );
+    for placeholder in [&report, &long] {
+        assert!(
+            is_placeholder(placeholder),
+            "{}\n{said}",
+            placeholder.display()
+        );
+    }
+    assert!(!said.contains("warning"), "{said}");
+}
+
 #[test]
 fn a_file_that_is_to_stay_on_the_device_stays() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
