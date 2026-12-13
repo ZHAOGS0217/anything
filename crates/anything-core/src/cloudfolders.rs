@@ -262,13 +262,35 @@ pub(crate) fn drive_bit(path: &str) -> Option<u32> {
 #[cfg(windows)]
 pub(crate) fn stream_drives() -> Vec<CloudFolder> {
     use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        GetThreadErrorMode, SetThreadErrorMode, SEM_FAILCRITICALERRORS,
+    };
+    const DRIVE_REMOVABLE: u32 = 2;
     const DRIVE_FIXED: u32 = 3;
     const DRIVE_RAMDISK: u32 = 6;
+
+    /// While this is there, a reader with nothing in it is an error, and
+    /// not a question to the person at the computer.
+    struct Quietly(u32);
+    impl Drop for Quietly {
+        fn drop(&mut self) {
+            // SAFETY: the mode this thread had before.
+            unsafe { SetThreadErrorMode(self.0, std::ptr::null_mut()) };
+        }
+    }
+    // SAFETY: about this thread only, and a place for the mode it had.
+    let _quietly = unsafe {
+        let mut before = GetThreadErrorMode();
+        SetThreadErrorMode(before | SEM_FAILCRITICALERRORS, &mut before);
+        Quietly(before)
+    };
+
     let mut found = Vec::new();
     // SAFETY: no arguments.
     let present = unsafe { GetLogicalDrives() };
-    // Not A: and B:, and not what would have to be waited for: network
-    // drives, and readers with nothing in them.
+    // Not A: and B:, and not what would have to be waited for: a network
+    // drive whose server is away. (Google Drive shows its drive as a disk
+    // of the computer.)
     for letter in b'C'..=b'Z' {
         if present & (1 << (letter - b'A')) == 0 {
             continue;
@@ -277,7 +299,7 @@ pub(crate) fn stream_drives() -> Vec<CloudFolder> {
         let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
         // SAFETY: a NUL-terminated string.
         let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
-        if kind != DRIVE_FIXED && kind != DRIVE_RAMDISK {
+        if !matches!(kind, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_RAMDISK) {
             continue;
         }
         let name = volume_of(&root).and_then(|(label, system)| stream_volume_name(&label, &system));
