@@ -1030,6 +1030,53 @@ impl FileTable {
         self.sweep_dirs(doomed, removed_content);
     }
 
+    /// Names of what is right in the root `path`, `at_most` of them: enough
+    /// to tell the folder from another one (see [`crate::place`]).
+    pub fn names_in_root(&mut self, path: &str, at_most: usize) -> Vec<String> {
+        let Some(dir) = self.dir_index(path) else {
+            return Vec::new();
+        };
+        (0..self.len() as u32)
+            .filter(|&i| self.is_live(i) && self.parents[i as usize] == dir)
+            .take(at_most)
+            .map(|i| self.name(i).to_string())
+            .collect()
+    }
+
+    /// The root `from` is found at `to` now (see [`crate::place`]): every
+    /// folder under it is under `to`, and its files with it, as they are.
+    /// Nothing is read again for that; the rows and their ids stay.
+    /// Returns whether there was such a root to move. One that would land
+    /// on a folder the table knows already stays where it is.
+    pub fn move_root(&mut self, from: &str, to: &str) -> bool {
+        let Some(root) = self.dir_index(from) else {
+            return false;
+        };
+        if from == to || self.dirs[root as usize].root != root || self.dir_index(to).is_some() {
+            return false;
+        }
+        self.touch();
+        let mut key = String::new();
+        for dir in &mut self.dirs {
+            if dir.root != root {
+                continue;
+            }
+            let below = dir.path[from.len()..].trim_start_matches(['/', MAIN_SEPARATOR]);
+            let path = if below.is_empty() {
+                to.to_string()
+            } else {
+                join_path(to, below)
+            };
+            key.clear();
+            fold_into(&path, &mut key);
+            dir.path = path.into();
+            dir.key = key.as_str().into();
+        }
+        // Folders are looked up by their paths.
+        self.dir_lookup = None;
+        true
+    }
+
     /// Start a mark-and-sweep rescan of `root`: clears the "seen" marks.
     pub fn begin_scan(&mut self, root: u32) {
         for i in 0..self.len() {
@@ -1705,6 +1752,104 @@ mod tests {
         let again = put(&mut t, root, "Docs", DIR);
         assert_eq!(again.change, Change::New);
         assert!(t.dir_of_entry(again.index).is_some());
+    }
+
+    #[test]
+    fn a_root_that_moved_takes_everything_along() {
+        let (mut t, _) = sample();
+        let other = t.ensure_root(&sep("/other"));
+        put(&mut t, other, "keep.txt", file(1, 1));
+        let ids: Vec<u64> = (0..t.len() as u32).map(|i| t.id(i)).collect();
+        let generation = t.generation();
+        let budget = t.find_path(&sep("/data/Docs/budget.xlsx")).unwrap();
+
+        assert!(t.move_root(&sep("/data"), &sep("/media/Stick")));
+        assert!(t.generation() != generation);
+        // Found under the new path, with the row and the id it had.
+        assert_eq!(
+            t.find_path(&sep("/media/Stick/Docs/budget.xlsx")),
+            Some(budget)
+        );
+        assert_eq!(t.path(budget), sep("/media/Stick/Docs/budget.xlsx"));
+        assert_eq!(t.find_path(&sep("/data/Docs/budget.xlsx")), None);
+        assert_eq!(t.dir_index(&sep("/data")), None);
+        assert_eq!(t.dir_index(&sep("/data/Docs")), None);
+        let docs = t.dir_index(&sep("/media/Stick/Docs")).unwrap();
+        // Paths are matched in their folded form.
+        assert_eq!(&*t.dirs()[docs as usize].key, sep("/media/stick/docs"));
+        assert_eq!(
+            (0..t.len() as u32).map(|i| t.id(i)).collect::<Vec<_>>(),
+            ids
+        );
+        let roots: Vec<&str> = t
+            .roots()
+            .iter()
+            .map(|&d| &*t.dirs()[d as usize].path)
+            .collect();
+        assert_eq!(roots, [sep("/media/Stick"), sep("/other")]);
+        // The other root is where it was.
+        let keep = t.find_path(&sep("/other/keep.txt")).unwrap();
+        assert_eq!(t.path(keep), sep("/other/keep.txt"));
+
+        // New entries land under the new path.
+        let new = put(&mut t, docs, "new.txt", file(1, 1)).index;
+        assert_eq!(t.path(new), sep("/media/Stick/Docs/new.txt"));
+
+        // And the table is the same after a round trip to disk.
+        let tmp = tempfile::tempdir().unwrap();
+        let saved = tmp.path().join("files.bin");
+        t.save(&saved).unwrap();
+        let mut loaded = FileTable::load(&saved).unwrap();
+        assert_eq!(
+            loaded.find_path(&sep("/media/Stick/Docs/budget.xlsx")),
+            Some(budget)
+        );
+    }
+
+    #[test]
+    fn a_root_is_known_by_what_is_right_in_it() {
+        let (mut t, _) = sample();
+        let mut names = t.names_in_root(&sep("/data"), 10);
+        names.sort();
+        assert_eq!(names, ["Docs", "Report Final.PDF", "notes.txt"]);
+        assert_eq!(t.names_in_root(&sep("/data"), 2).len(), 2);
+        assert!(t.names_in_root(&sep("/nowhere"), 10).is_empty());
+        // What was deleted is not known any more.
+        let notes = t.find_path(&sep("/data/notes.txt")).unwrap();
+        t.remove(notes, &mut Vec::new());
+        assert_eq!(t.names_in_root(&sep("/data"), 10).len(), 2);
+    }
+
+    #[test]
+    fn a_root_moves_only_to_where_there_is_room() {
+        let (mut t, _) = sample();
+        let other = t.ensure_root(&sep("/other"));
+        put(&mut t, other, "keep.txt", file(1, 1));
+        // Not a root, not there, onto itself, and onto another.
+        assert!(!t.move_root(&sep("/data/Docs"), &sep("/elsewhere")));
+        assert!(!t.move_root(&sep("/nowhere"), &sep("/elsewhere")));
+        assert!(!t.move_root(&sep("/data"), &sep("/data")));
+        assert!(!t.move_root(&sep("/data"), &sep("/other")));
+        assert!(t.find_path(&sep("/data/Docs/budget.xlsx")).is_some());
+    }
+
+    #[test]
+    fn a_whole_drive_moves_like_a_folder() {
+        // The top of a drive keeps its separator; what is below has one.
+        let top = MAIN_SEPARATOR.to_string();
+        let mut t = FileTable::new();
+        let root = t.ensure_root(&top);
+        put(&mut t, root, "a.txt", file(1, 1));
+        let sub = put(&mut t, root, "sub", DIR).index;
+        let sub = t.dir_of_entry(sub).unwrap();
+        put(&mut t, sub, "b.txt", file(1, 1));
+
+        assert!(t.move_root(&top, &sep("/mnt/usb")));
+        assert!(t.find_path(&sep("/mnt/usb/a.txt")).is_some());
+        assert!(t.find_path(&sep("/mnt/usb/sub/b.txt")).is_some());
+        assert!(t.move_root(&sep("/mnt/usb"), &top));
+        assert!(t.find_path(&sep("/a.txt")).is_some());
+        assert!(t.find_path(&sep("/sub/b.txt")).is_some());
     }
 
     #[test]

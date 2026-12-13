@@ -202,6 +202,7 @@ impl Env {
                 read_only: false,
                 worker_exe: None,
                 live: false,
+                check_now: false,
                 recognition: recognition.clone(),
                 file_tables: FileTables::Off,
                 online_files: OnlineFiles::With(self.cloud.clone()),

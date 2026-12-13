@@ -63,6 +63,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crossbeam_channel::{bounded, never, select, unbounded, Receiver, Sender, TrySendError};
 use parking_lot::{Condvar, Mutex, RwLock};
 
+use crate::checked::Checked;
 use crate::cloud::{self, CloudFiles, FetchError, Kept};
 use crate::config::{
     normalize_excluded_folder, normalize_root, path_is_within, Config, DataPaths, Excluder,
@@ -73,6 +74,7 @@ use crate::filetypes::ContentKind;
 use crate::ntfs::{FileTableUse, TableScans, Volumes};
 use crate::ocr::cache::{Cache, Key};
 use crate::ocr::{PageText, Pages, Recognizer};
+use crate::place::{self, Move, Style};
 use crate::query::Now;
 use crate::search::{
     self, Preview, SearchError, SearchRequest, SearchResults, SortKey, Suggestion,
@@ -123,6 +125,9 @@ const FETCH_PAUSES: [u64; 5] = [5, 30, 120, 600, 1800];
 /// How long the end of the engine waits for a file to go back to the
 /// cloud.
 const FETCH_FAREWELL: Duration = Duration::from_secs(5);
+/// This many names of what the index has in a folder are looked for to
+/// tell the folder from another one (see [`place::came_along`]).
+const KNOWN_NAMES: usize = 64;
 /// Version of what the index holds; see `upgrade_index`.
 const INDEX_FORMAT: u32 = 2;
 
@@ -166,6 +171,11 @@ pub struct EngineOptions {
     /// Follow file system changes and rescan periodically. Without it the
     /// index is only brought up to date at start-up and on request.
     pub live: bool,
+    /// Go through all folders when the engine starts, whatever the
+    /// configuration says about doing that unasked
+    /// ([`Config::rescan_automatically`]): opening the engine this way is
+    /// asking.
+    pub check_now: bool,
     /// What reads scans and pictures.
     pub recognition: Recognition,
     /// Where the file tables of volumes come from, for the folders that
@@ -246,6 +256,7 @@ impl EngineOptions {
             read_only: false,
             worker_exe: std::env::current_exe().ok(),
             live: true,
+            check_now: false,
             recognition: Recognition::Detect,
             file_tables: FileTables::System {
                 helper: std::env::current_exe().ok(),
@@ -293,6 +304,15 @@ pub struct Status {
     pub watch: WatchStatus,
     /// Configured folders that do not exist (unplugged drives, …).
     pub missing_roots: Vec<String>,
+    /// The folders are gone through for changes without being asked, at
+    /// the start and from time to time
+    /// ([`Config::rescan_automatically`]); otherwise only when asked.
+    pub rescans_automatically: bool,
+    /// Since when all folders have been gone through: the earliest of the
+    /// times at which the last scan of each ended (seconds since 1970).
+    /// Folders that are not there do not count. `None` while one of them
+    /// has not been gone through to the end, or there are none.
+    pub last_checked: Option<i64>,
     /// Most recent extraction failures: (path, reason).
     pub recent_errors: Vec<(String, String)>,
     /// Size of the content index on disk.
@@ -382,6 +402,14 @@ struct Shared {
     /// for, which a program that never asks — the command line tool —
     /// never pays for. Taken after the table, never before it.
     usage: Mutex<Option<Usage>>,
+    /// When each folder was last gone through (see [`crate::checked`]).
+    /// Taken by itself, for a moment.
+    checked: Mutex<Checked>,
+    /// The indexed folders that were found somewhere else than they were
+    /// written down, each with what it was and what it is (see
+    /// [`crate::place`]). An engine that only reads has them in mind and
+    /// nowhere else, and needs them again for every table it loads.
+    followed: Vec<(String, String)>,
 }
 
 /// Whether the engine is busy: what `Engine::wait_idle` waits for.
@@ -521,7 +549,7 @@ impl Engine {
     pub fn open(options: EngineOptions) -> Result<Engine, EngineError> {
         let paths = options.paths.clone();
         std::fs::create_dir_all(&paths.data_dir)?;
-        let config = Config::load(&paths.config_file);
+        let mut config = Config::load(&paths.config_file);
         let content = ContentIndex::open(&paths.content_dir())?;
         let mut writable = !options.read_only;
         if writable {
@@ -545,6 +573,36 @@ impl Engine {
                 (FileTable::new(), false)
             }
         };
+        // What says when the folders were gone through speaks of the table
+        // that was lost.
+        let mut checked = if loaded {
+            Checked::load(&paths.checked_file())
+        } else {
+            Checked::default()
+        };
+        if writable {
+            if !loaded {
+                let _ = std::fs::remove_file(paths.checked_file());
+            }
+            // The note of where the settings are is kept next to them.
+            if let Some(folder) = paths.config_file.parent() {
+                let _ = std::fs::create_dir_all(folder);
+            }
+        }
+        // The settings may have been carried somewhere else since they
+        // were last used, and folders with them.
+        let carried = Carried::look(&paths, &mut config, &mut table);
+        let mut table_moved = false;
+        for (from, to) in &carried.followed {
+            table_moved |= table.move_root(from, to);
+        }
+        let checked_moved = checked.follow(&carried.followed);
+        let usage = (!carried.followed.is_empty()).then(|| {
+            let mut usage = Usage::load(&paths.usage_file());
+            let moved = usage.follow(&carried.followed);
+            usage.repair(&table);
+            (usage, moved > 0)
+        });
         if writable {
             if !loaded && content.num_docs() > 0 {
                 // Without the table the ids in the content index mean nothing.
@@ -554,6 +612,15 @@ impl Engine {
                 table.reset_content_states();
             }
             upgrade_index(&paths, &mut table, loaded);
+            carried.settle(
+                &paths,
+                &config,
+                table_moved.then_some(&table),
+                usage
+                    .as_ref()
+                    .and_then(|(usage, moved)| moved.then_some(usage)),
+                checked_moved.then_some(&checked),
+            );
         }
         let shared = Arc::new(Shared {
             paths,
@@ -568,7 +635,9 @@ impl Engine {
             }),
             activity: Activity::new(writable),
             changes: AtomicU64::new(0),
-            usage: Mutex::new(None),
+            usage: Mutex::new(usage.map(|(usage, _)| usage)),
+            checked: Mutex::new(checked),
+            followed: carried.followed,
         });
         let mut engine = Engine {
             shared: shared.clone(),
@@ -861,7 +930,15 @@ impl Engine {
             return Ok(());
         }
         self.shared.content.reload()?;
-        if let Ok(table) = FileTable::load(&self.shared.paths.table_file()) {
+        if let Ok(mut table) = FileTable::load(&self.shared.paths.table_file()) {
+            // Until the owner of the index has seen to it, the table on
+            // disk has the folders where they were.
+            for (from, to) in &self.shared.followed {
+                table.move_root(from, to);
+            }
+            let mut checked = Checked::load(&self.shared.paths.checked_file());
+            checked.follow(&self.shared.followed);
+            *self.shared.checked.lock() = checked;
             *self.shared.table.write() = table;
             self.shared.usage_follows_table(true);
         }
@@ -884,6 +961,92 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// The settings as they were found: where, and with which of the indexed
+/// folders somewhere else than written down (see [`crate::place`]).
+struct Carried {
+    /// The folder the settings are in.
+    here: Option<String>,
+    /// The folder they were in when they were last used.
+    noted: Option<String>,
+    /// The indexed folders that came along: what each was, what it is.
+    followed: Vec<(String, String)>,
+}
+
+impl Carried {
+    /// Compare where the settings are with where they were, and have the
+    /// folders of `config` follow if they were carried somewhere else.
+    /// `table` says what is in the folders, where two could be meant.
+    fn look(paths: &DataPaths, config: &mut Config, table: &mut FileTable) -> Carried {
+        let here = place::of_settings(paths);
+        let noted = place::noted(&paths.place_file());
+        let mut followed = Vec::new();
+        if let (Some(before), Some(now)) = (&noted, &here) {
+            if let Some(moved) = Move::between(before, now, Style::HERE) {
+                followed = place::follow(config, &moved, Style::HERE, |was, now| {
+                    let known = table.names_in_root(was, KNOWN_NAMES);
+                    place::came_along(was, now, &known, Style::HERE)
+                });
+                log::info!(
+                    "the settings were in {before} and are in {now}: {} of the indexed \
+                     folders came along",
+                    followed.len()
+                );
+                for (from, to) in &followed {
+                    log::info!("{from} is {to} now");
+                }
+            }
+        }
+        Carried {
+            here,
+            noted,
+            followed,
+        }
+    }
+
+    /// Write down what [`Self::look`] found, as the owner of the index:
+    /// the folders where they are now, and where the settings are. Each
+    /// argument but the configuration is given when it has changed.
+    ///
+    /// The table goes first. The configuration says which folders are
+    /// indexed, and a table that is ahead of it is brought in line by the
+    /// next look, which finds nothing left to move in it; a configuration
+    /// ahead of its table would have the folders listed anew. The note
+    /// goes last, and not at all when something could not be written: the
+    /// next start then finds the settings carried once more.
+    fn settle(
+        &self,
+        paths: &DataPaths,
+        config: &Config,
+        table: Option<&FileTable>,
+        usage: Option<&Usage>,
+        checked: Option<&Checked>,
+    ) {
+        if !self.followed.is_empty() {
+            let written = table
+                .map_or(Ok(()), |table| table.save(&paths.table_file()))
+                .and_then(|()| config.save(&paths.config_file));
+            if let Err(e) = written {
+                log::warn!("cannot write down where the indexed folders are now: {e}");
+                return;
+            }
+            // These two are made again if they are lost.
+            if let Some(Err(e)) = usage.map(|usage| usage.save(&paths.usage_file())) {
+                log::warn!("cannot save {}: {e}", paths.usage_file().display());
+            }
+            if let Some(Err(e)) = checked.map(|checked| checked.save(&paths.checked_file())) {
+                log::warn!("cannot save {}: {e}", paths.checked_file().display());
+            }
+        }
+        if let Some(here) = &self.here {
+            if self.noted.as_ref() != Some(here) {
+                if let Err(e) = place::note(&paths.place_file(), here) {
+                    log::warn!("cannot write {}: {e}", paths.place_file().display());
+                }
+            }
+        }
     }
 }
 
@@ -926,6 +1089,18 @@ fn publish_counts(shared: &Shared) {
             table.content_counts(),
         )
     };
+    let (reads_online, automatically, last_checked) = {
+        let config = shared.config.read();
+        (
+            config.reads_online_files(),
+            config.rescan_automatically,
+            // Without having looked which folders are there: all count.
+            shared
+                .checked
+                .lock()
+                .all_since(config.roots.iter().map(String::as_str)),
+        )
+    };
     let mut status = shared.status.lock();
     status.entries = entries;
     status.folders = folders;
@@ -933,7 +1108,9 @@ fn publish_counts(shared: &Shared) {
     status.content_indexed = counts.indexed;
     status.content_failed = counts.failed;
     status.ocr.waiting = counts.unread;
-    status.online.enabled = shared.config.read().reads_online_files();
+    status.online.enabled = reads_online;
+    status.rescans_automatically = automatically;
+    status.last_checked = last_checked;
     status.online.files = counts.online;
     status.online.unread = counts.online_unread;
     status.online.scans = counts.online_scans;
@@ -1132,6 +1309,8 @@ struct Coordinator {
     command_tx: Sender<Command>,
     worker_exe: Option<PathBuf>,
     live: bool,
+    /// See [`EngineOptions::check_now`].
+    check_now: bool,
     table_loaded: bool,
 
     config: Config,
@@ -1142,8 +1321,17 @@ struct Coordinator {
     scan: Option<ActiveScan>,
     last_full_scan: Instant,
     missing_roots: Vec<String>,
+    /// The record of when the folders were gone through has changed since
+    /// it was written; it is written with the table.
+    checked_dirty: bool,
+    /// It has been said once that the watcher lost changes and that
+    /// nothing is done about it unasked.
+    missed_noted: bool,
 
     watcher: Option<Arc<Mutex<FsWatcher>>>,
+    /// Stops what is watching the folders of the index one by one for the
+    /// watcher there is now (see [`Self::take_as_found`]).
+    known_watches: Arc<AtomicBool>,
     dirty: HashSet<String>,
     dirty_since: Option<Instant>,
 
@@ -1646,12 +1834,16 @@ impl Coordinator {
             command_tx,
             worker_exe: options.worker_exe.clone(),
             live: options.live,
+            check_now: options.check_now,
             table_loaded,
             scan_queue: VecDeque::new(),
             scan: None,
             last_full_scan: now,
             missing_roots: Vec::new(),
+            checked_dirty: false,
+            missed_noted: false,
             watcher: None,
+            known_watches: Arc::new(AtomicBool::new(false)),
             dirty: HashSet::new(),
             dirty_since: None,
             tables: options
@@ -1949,14 +2141,21 @@ impl Coordinator {
 
         // Watching.
         let want_watch = self.live && new.watch;
+        // A watcher that was made just now watches nothing yet.
+        let mut fresh_watcher = false;
         if !want_watch {
             self.watcher = None;
+            self.known_watches.store(true, Ordering::Relaxed);
         } else if self.watcher.is_none() {
             let tx = self.command_tx.clone();
             match FsWatcher::new(move |events| {
                 let _ = tx.send(Command::Fs(events));
             }) {
-                Ok(watcher) => self.watcher = Some(Arc::new(Mutex::new(watcher))),
+                Ok(watcher) => {
+                    self.watcher = Some(Arc::new(Mutex::new(watcher)));
+                    self.known_watches = Arc::new(AtomicBool::new(false));
+                    fresh_watcher = true;
+                }
                 Err(e) => log::warn!("file watching unavailable: {e}"),
             }
         }
@@ -1993,18 +2192,42 @@ impl Coordinator {
         self.delete_docs(removed_docs);
         self.dirty
             .retain(|dir| new.roots.iter().any(|r| path_is_within(dir, r)));
+        if self
+            .shared
+            .checked
+            .lock()
+            .retain(|folder| new.roots.iter().any(|root| root == folder))
+        {
+            self.checked_dirty = true;
+            self.table_dirty = true;
+        }
+        self.missing_roots.retain(|root| new.roots.contains(root));
 
+        // Going through the folders unasked was switched on just now: the
+        // start of this run did not.
+        let switched_on = asked && new.rescan_automatically && !old.rescan_automatically;
+        let mut as_found = Vec::new();
         for root in &new.roots {
             let is_new = !old.roots.contains(root);
-            if is_new {
+            if is_new || fresh_watcher {
                 if let Some(watcher) = &self.watcher {
                     watcher.lock().watch_root(root);
                 }
             }
-            if is_new || policy_changed || roots_removed {
-                self.queue_root(root.clone(), asked);
+            // A folder that was added is gone through. So is every folder
+            // when the engine starts, where that is not left to be asked
+            // for; and all of them when the rules have changed.
+            let scan = policy_changed
+                || roots_removed
+                || switched_on
+                || (is_new && (asked || self.due_at_start(root)));
+            if scan {
+                self.queue_root(root.clone(), asked && !switched_on);
+            } else if is_new || fresh_watcher {
+                as_found.push(root.clone());
             }
         }
+        self.take_as_found(as_found, !asked);
         if !new.ntfs_fast_scan {
             if let Some(tables) = &self.tables {
                 tables.forget();
@@ -2024,6 +2247,91 @@ impl Coordinator {
         self.setup_fetching(asked);
         self.shared.changed();
         self.status_dirty = true;
+    }
+
+    /// Is the folder `root` gone through as the engine starts?
+    fn due_at_start(&self, root: &str) -> bool {
+        if self.check_now || self.config.rescan_automatically || !self.table_loaded {
+            return true;
+        }
+        // Left to be asked for, then. But a folder that was never gone
+        // through to the end has no index to take as it is: it was added
+        // and the program closed before the scan was over, or the record
+        // is lost.
+        if self.shared.checked.lock().at(root).is_none() {
+            return true;
+        }
+        let table = self.shared.table.read();
+        !table
+            .roots()
+            .iter()
+            .any(|&dir| &*table.dirs()[dir as usize].path == root)
+    }
+
+    /// These folders are not gone through now, and what the index has of
+    /// them is taken as it is. Two things that a scan would have done on
+    /// its way are done for them here.
+    ///
+    /// A scan finds out that a folder is not there (see
+    /// `start_next_scan`); `look` has that looked at.
+    ///
+    /// And where every folder needs a watch of its own (see
+    /// [`crate::watch`]), it is the scan that sets them up, folder by
+    /// folder as it comes by. Here the folders that the index knows are
+    /// watched instead, on a thread of their own: it takes a moment for a
+    /// hundred thousand of them. What was made while nobody looked is not
+    /// in the index and so is not watched, until somebody asks for the
+    /// folders to be gone through.
+    fn take_as_found(&mut self, roots: Vec<String>, look: bool) {
+        if roots.is_empty() {
+            return;
+        }
+        let mut there = Vec::new();
+        for root in roots {
+            if !look {
+                there.push(root);
+            } else if Path::new(&root).is_dir() {
+                self.missing_roots.retain(|r| *r != root);
+                there.push(root);
+            } else if !self.missing_roots.contains(&root) {
+                log::warn!("indexed folder is not available: {root}");
+                self.missing_roots.push(root);
+            }
+        }
+        self.status_dirty = true;
+        let Some(watcher) = self.watcher.clone() else {
+            return;
+        };
+        if !PER_DIRECTORY || there.is_empty() {
+            return;
+        }
+        let folders: Vec<String> = {
+            let table = self.shared.table.read();
+            let dirs = table.dirs();
+            dirs.iter()
+                .filter(|dir| !dir.deleted)
+                .filter(|dir| {
+                    let root = &dirs[dir.root as usize].path;
+                    there.iter().any(|r| **r == **root)
+                })
+                .map(|dir| dir.path.to_string())
+                .collect()
+        };
+        let stop = self.known_watches.clone();
+        let spawned = std::thread::Builder::new()
+            .name("watches".into())
+            .spawn(move || {
+                for folder in &folders {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    watcher.lock().watch_dir(folder);
+                }
+                log::debug!("watching the {} folders of the index", folders.len());
+            });
+        if let Err(e) = spawned {
+            log::warn!("cannot start the thread that watches folders: {e}");
+        }
     }
 
     /// Start or stop the third lane as the configuration wants it.
@@ -2432,8 +2740,24 @@ impl Coordinator {
             return;
         };
         let cancelled = scan.cancel.load(Ordering::Relaxed);
+        // A drive that is pulled out while it is gone through looks like a
+        // folder in which everything was deleted: one folder after the
+        // other is not there any more. Nothing was deleted, and a scan
+        // that ends without its folder has shown nothing. What it did not
+        // get to see stays, as it does for a folder that is not there
+        // when its scan begins.
+        let gone = scan.root.is_some() && !cancelled && !Path::new(&scan.label).is_dir();
+        if gone {
+            log::warn!(
+                "indexed folder went away while it was gone through: {}",
+                scan.label
+            );
+            if !self.missing_roots.contains(&scan.label) {
+                self.missing_roots.push(scan.label.clone());
+            }
+        }
         let mut removed_docs = Vec::new();
-        if let (Some(root), false) = (scan.root, cancelled) {
+        if let (Some(root), false) = (scan.root, cancelled || gone) {
             let mut table = self.shared.table.write();
             table.mark_subtrees_seen(&scan.failed_dirs);
             let removed = table.end_scan(root, &mut removed_docs);
@@ -2442,6 +2766,13 @@ impl Coordinator {
                 scan.label,
                 scan.entries
             );
+            drop(table);
+            // On record once the table is on disk (see `save_table`).
+            self.shared
+                .checked
+                .lock()
+                .set(&scan.label, Now::system().unix_secs);
+            self.checked_dirty = true;
         }
         self.delete_docs(removed_docs);
         self.last_full_scan = Instant::now();
@@ -2489,8 +2820,17 @@ impl Coordinator {
 
     fn note_fs_events(&mut self, events: FsEvents) {
         if events.rescan {
-            for root in self.config.roots.clone() {
-                self.queue_root(root, false);
+            if self.config.rescan_automatically {
+                for root in self.config.roots.clone() {
+                    self.queue_root(root, false);
+                }
+            } else if !self.missed_noted {
+                // Only going through the folders finds what was lost, and
+                // that is left to be asked for.
+                self.missed_noted = true;
+                log::warn!(
+                    "the file watcher lost changes; the folders are gone through when asked"
+                );
             }
         }
         let table_in_use = self.tables.as_ref().is_some_and(|tables| tables.in_use());
@@ -3367,6 +3707,15 @@ impl Coordinator {
                 self.saved_next_id = Some(table.next_id());
                 self.table_dirty = false;
                 self.last_table_save = Instant::now();
+                // After the table, never before it: a folder is on record
+                // as gone through when what the scan found is on disk.
+                if self.checked_dirty {
+                    let file = self.shared.paths.checked_file();
+                    match self.shared.checked.lock().save(&file) {
+                        Ok(()) => self.checked_dirty = false,
+                        Err(e) => log::warn!("cannot save {}: {e}", file.display()),
+                    }
+                }
                 true
             }
             Err(e) => {
@@ -3430,7 +3779,10 @@ impl Coordinator {
         // Text recognition can go on for hours; the upkeep does not wait
         // for it.
         if !indexing {
-            if self.live && self.last_full_scan.elapsed() >= self.rescan_interval() {
+            if self.live
+                && self.config.rescan_automatically
+                && self.last_full_scan.elapsed() >= self.rescan_interval()
+            {
                 self.last_full_scan = Instant::now();
                 for root in self.config.roots.clone() {
                     self.queue_root(root, false);
@@ -3552,6 +3904,14 @@ impl Coordinator {
             files_read: self.files_read,
             watch,
             missing_roots: self.missing_roots.clone(),
+            rescans_automatically: self.config.rescan_automatically,
+            last_checked: self.shared.checked.lock().all_since(
+                self.config
+                    .roots
+                    .iter()
+                    .filter(|root| !self.missing_roots.contains(root))
+                    .map(String::as_str),
+            ),
             recent_errors: self.recent_errors.iter().cloned().collect(),
             // Not looked up while files pour in (a commit does); text
             // recognition leaves time for it.
@@ -3622,13 +3982,14 @@ impl Coordinator {
             scan.cancel.store(true, Ordering::Relaxed);
         }
         self.watcher = None;
+        self.known_watches.store(true, Ordering::Relaxed);
         self.pool = None;
         self.stop_readers();
         self.stop_fetchers(true);
         if !self.content_broken && (!self.marks.is_empty() || self.deletes_pending) {
             self.commit();
         }
-        if self.table_dirty || self.saved_next_id.is_none() {
+        if self.table_dirty || self.checked_dirty || self.saved_next_id.is_none() {
             self.save_table();
         }
         if let Err(e) = self.shared.content.end_write() {

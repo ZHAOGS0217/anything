@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 use anstyle::{AnsiColor, Style};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
-use anything_core::config::{path_is_within, Config, DataPaths};
+use anything_core::config::{path_is_within, portable_folder, program_file, Config, DataPaths};
 use anything_core::engine::{Engine, EngineOptions, FileTables, Recognition, Status};
 use anything_core::extract::{extract_document, ExtractError, ExtractOptions};
 use anything_core::filetypes::{content_kind_for_name, is_ocr_image_name, ContentKind};
+use anything_core::filters::{self, Filter};
 use anything_core::ntfs::FileTableUse;
 use anything_core::ocr::{self, Recognizer};
 use anything_core::query::{SearchMode, SearchOptions};
@@ -33,6 +34,13 @@ struct Cli {
     /// Keep configuration and index in DIR instead of the default location
     #[arg(long, global = true, value_name = "DIR")]
     data_dir: Option<PathBuf>,
+
+    /// Keep configuration and index in the folder `anything-data` next to
+    /// this program, and make that folder if it is not there. Once it is
+    /// there it is used without this: the program can be carried about
+    /// with its index, on a memory stick for one
+    #[arg(long, global = true, conflicts_with = "data_dir")]
+    portable: bool,
 
     /// Print diagnostic messages (repeat for more)
     #[arg(short, long, global = true, action = ArgAction::Count)]
@@ -81,6 +89,20 @@ enum Command {
         #[command(subcommand)]
         action: Option<CloudAction>,
     },
+    /// List the filters that narrow a search down to a kind of file
+    /// (`search --filter NAME`, and the list next to the search box of the
+    /// window), or add, change and remove them
+    Filters {
+        #[command(subcommand)]
+        action: Option<FiltersAction>,
+    },
+    /// Show whether the folders are gone through for changes at every
+    /// start and from time to time, or leave that to be asked for
+    /// (`anything-cli index` asks, and so does F5 in the window)
+    Rescans {
+        #[command(subcommand)]
+        action: Option<RescansAction>,
+    },
     /// Keep the index up to date until interrupted (Ctrl-C)
     Watch,
     /// Print the text Anything extracts from a file
@@ -123,6 +145,36 @@ enum CloudAction {
 }
 
 #[derive(Subcommand)]
+enum RescansAction {
+    /// Go through all folders whenever Anything starts, and from time to
+    /// time while it runs (this is how it is unless switched off)
+    On,
+    /// Go through the folders only when asked. What is in the index is
+    /// taken as it is until then: nothing is looked at when Anything
+    /// starts, which suits a large or slow drive, and an index that is
+    /// carried about with its drive
+    Off,
+}
+
+#[derive(Subcommand)]
+enum FiltersAction {
+    /// Add a filter, or change the one of that name
+    Add {
+        /// What the filter is called
+        name: String,
+        /// What it lets through, in the search syntax: `ext:mp4;mkv`,
+        /// `type:image size:>1mb` (see `anything-cli syntax`). Several
+        /// arguments are put together.
+        #[arg(required = true, allow_hyphen_values = true)]
+        search: Vec<String>,
+    },
+    /// Remove a filter
+    Remove { name: String },
+    /// Have the filters again that Anything comes with, and no others
+    Reset,
+}
+
+#[derive(Subcommand)]
 enum ExcludeAction {
     /// Leave folders out: nothing in them is indexed, so nothing in them
     /// is found
@@ -162,8 +214,14 @@ struct SearchArgs {
     /// as a phrase, unless it uses search syntax itself: quotes, a filter
     /// such as `ext:pdf`, `|` or `OR`, an excluded word (`-draft`, `!draft`)
     /// or a wildcard (`rep*t`, `b?dget`).
-    #[arg(required = true)]
+    #[arg(required_unless_present = "filter")]
     query: Vec<String>,
+
+    /// Only what this filter lets through: `--filter video`. Without
+    /// search terms, everything it lets through, the newest first.
+    /// `anything-cli filters` lists the filters.
+    #[arg(short = 'f', long, value_name = "NAME")]
+    filter: Option<String>,
 
     /// Match file names and paths only
     #[arg(short = 'n', long, conflicts_with = "contents")]
@@ -249,6 +307,10 @@ FILTERS
   modified:2024-03               thisweek, lastmonth, 3d, 2w, 6m, 1y,
   modified:2024-01..2024-06      a date, or a range with ..  <  >
 
+Filters that are needed again and again have names: `anything-cli filters`
+lists them, `search --filter video` uses one, and the window has them in a
+list next to the search box.
+
 Words match by prefix while you type: `repo` finds `report`. Use quotes or
 --word for exact words. Matching ignores case and accents unless
 --case-sensitive is given.
@@ -272,9 +334,12 @@ fn main() -> ExitCode {
     };
     anything_core::logging::init(level, None, true);
 
-    let paths = match &cli.data_dir {
-        Some(dir) => DataPaths::in_dir(dir),
-        None => DataPaths::default_locations(),
+    let paths = match data_paths(&cli) {
+        Ok(paths) => paths,
+        Err(message) => {
+            eprintln!("anything-cli: {message}");
+            return ExitCode::from(2);
+        }
     };
     let result = match cli.command {
         Command::Index {
@@ -288,6 +353,8 @@ fn main() -> ExitCode {
         Command::Roots { action } => cmd_roots(paths, action),
         Command::Exclude { action } => cmd_exclude(paths, action),
         Command::Cloud { action } => cmd_cloud(paths, action),
+        Command::Filters { action } => cmd_filters(&paths, action),
+        Command::Rescans { action } => cmd_rescans(paths, action),
         Command::Watch => cmd_watch(paths),
         Command::Extract {
             file,
@@ -310,14 +377,38 @@ fn main() -> ExitCode {
 
 type CmdResult = Result<ExitCode, String>;
 
-fn open(paths: DataPaths, read_only: bool, live: bool) -> Result<Engine, String> {
-    open_with(paths, read_only, live, Recognition::Detect)
+/// Where configuration and index are: where the command line says, else in
+/// the folder next to the program that makes it portable, else where the
+/// system has such things.
+fn data_paths(cli: &Cli) -> Result<DataPaths, String> {
+    if let Some(dir) = &cli.data_dir {
+        return Ok(DataPaths::in_dir(dir));
+    }
+    let program = program_file();
+    if cli.portable {
+        let folder = program
+            .as_deref()
+            .and_then(portable_folder)
+            .ok_or("--portable: cannot tell where this program is")?;
+        std::fs::create_dir_all(&folder)
+            .map_err(|e| format!("--portable: cannot make {}: {e}", folder.display()))?;
+        return Ok(DataPaths::in_dir(&folder));
+    }
+    Ok(DataPaths::for_program(program.as_deref()))
 }
 
+fn open(paths: DataPaths, read_only: bool, live: bool) -> Result<Engine, String> {
+    open_with(paths, read_only, live, false, Recognition::Detect)
+}
+
+/// `check_now`: the command is there to bring the index up to date, so
+/// the folders are gone through whether the settings leave that to be
+/// asked for or not.
 fn open_with(
     paths: DataPaths,
     read_only: bool,
     live: bool,
+    check_now: bool,
     recognition: Recognition,
 ) -> Result<Engine, String> {
     Engine::open(EngineOptions {
@@ -325,6 +416,7 @@ fn open_with(
         read_only,
         worker_exe: std::env::current_exe().ok(),
         live,
+        check_now,
         recognition,
         // Read when this is run by an administrator; a command never asks
         // to become one.
@@ -573,7 +665,7 @@ fn cmd_index(
     } else {
         Recognition::Detect
     };
-    let engine = open_with(paths, false, false, recognition)?;
+    let engine = open_with(paths, false, false, true, recognition)?;
     if engine.is_read_only() {
         return Err(OWNED_ELSEWHERE.into());
     }
@@ -611,6 +703,65 @@ fn cmd_index(
     }
     print_summary(&status, &engine.config(), no_ocr);
     println!("done in {:.1} s", started.elapsed().as_secs_f64());
+    Ok(if was_interrupted {
+        ExitCode::from(130)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn cmd_rescans(paths: DataPaths, action: Option<RescansAction>) -> CmdResult {
+    let Some(action) = action else {
+        let engine = open(paths, true, false)?;
+        let status = engine.status();
+        println!(
+            "Going through the folders at every start and from time to time: {}",
+            if status.rescans_automatically {
+                "on"
+            } else {
+                "off"
+            }
+        );
+        if !engine.config().roots.is_empty() {
+            println!("Last gone through: {}", checked_line(&status));
+        }
+        if status.rescans_automatically {
+            println!(
+                "\nEvery start of Anything looks at all folders for what has changed, \
+                 and reads\nwhat is new. With `anything-cli rescans off` that is left to \
+                 be asked for:\nthe index is taken as it is, and brought up to date by \
+                 `anything-cli index`\nor by F5 in the window. Changes that happen while \
+                 Anything runs are\nfollowed either way."
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    // Not gone through for having been opened: `on` does that by itself,
+    // and `off` is said by somebody who does not want it.
+    let engine = open(paths, false, false)?;
+    if engine.is_read_only() {
+        return Err(OWNED_ELSEWHERE.into());
+    }
+    let mut config = engine.config();
+    config.rescan_automatically = matches!(action, RescansAction::On);
+    let on = config.rescan_automatically;
+    engine.set_config(config).map_err(|e| e.to_string())?;
+    if on {
+        eprintln!("the folders are gone through at every start and from time to time");
+    } else {
+        eprintln!(
+            "the folders are gone through only when asked: `anything-cli index`, \
+             or F5 in the window"
+        );
+    }
+    let interrupted = install_interrupt_flag();
+    follow_progress(&engine, &interrupted);
+    let was_interrupted = interrupted.load(Ordering::Relaxed);
+    engine.shutdown();
+    if was_interrupted {
+        println!("interrupted; progress so far is saved");
+    }
+    print_summary(&engine.status(), &engine.config(), false);
     Ok(if was_interrupted {
         ExitCode::from(130)
     } else {
@@ -663,6 +814,9 @@ fn cmd_status(paths: DataPaths) -> CmdResult {
         let label = if i == 0 { "Left out:" } else { "" };
         println!("{label:<15} {folder}");
     }
+    if !config.roots.is_empty() {
+        println!("Checked:        {}", checked_line(&status));
+    }
     println!(
         "Entries:        {} files and folders",
         format_count(status.entries as u64)
@@ -703,6 +857,27 @@ fn cmd_status(paths: DataPaths) -> CmdResult {
         println!("Index problem:  cannot be written at the moment ({error})");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// One line on when the folders were last gone through for changes, and
+/// when they are again.
+fn checked_line(status: &Status) -> String {
+    let when = match status.last_checked {
+        Some(secs) => chrono::DateTime::from_timestamp(secs, 0)
+            .map(|utc| {
+                utc.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_default(),
+        None => "not all folders have been gone through yet".to_string(),
+    };
+    let again = if status.rescans_automatically {
+        "again at every start"
+    } else {
+        "again only when asked: `anything-cli index`, or F5 in the window"
+    };
+    format!("{when}; {again}")
 }
 
 /// One line on the files that cloud storage keeps online.
@@ -941,6 +1116,86 @@ impl Palette {
 }
 
 /// Write `text` with the byte `ranges` in `accent` and the rest in `base`.
+/// The names of filters, for a sentence.
+fn filter_names(filters: &[Filter]) -> String {
+    if filters.is_empty() {
+        return "none (`anything-cli filters reset` brings the standard ones back)".to_string();
+    }
+    filters
+        .iter()
+        .map(|filter| filter.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn cmd_filters(paths: &DataPaths, action: Option<FiltersAction>) -> CmdResult {
+    let file = paths.filters_file();
+    let mut all = filters::load(&file);
+    let keep = |all: &[Filter]| {
+        filters::save(&file, all).map_err(|e| format!("cannot write {}: {e}", file.display()))
+    };
+    match action {
+        None => {
+            if all.is_empty() {
+                println!("There are no filters. `anything-cli filters reset` brings the standard ones back.");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let width = all
+                .iter()
+                .map(|filter| filter.name.chars().count())
+                .max()
+                .unwrap_or(0);
+            for filter in &all {
+                let pad = width - filter.name.chars().count();
+                println!("{}{}  {}", filter.name, " ".repeat(pad), filter.search);
+                for problem in filter.problems() {
+                    eprintln!("warning: {}: {problem}", filter.name);
+                }
+            }
+        }
+        Some(FiltersAction::Add { name, search }) => {
+            let filter = Filter::new(name.trim(), search.join(" ").trim());
+            if filter.name.is_empty() {
+                return Err("a filter needs a name".into());
+            }
+            for problem in filter.problems() {
+                eprintln!("warning: {problem}");
+            }
+            let known = filters::find(&all, &filter.name).map(|known| known.name.clone());
+            match known {
+                Some(known) => {
+                    // The name stays as it was written first.
+                    let at = all.iter().position(|other| other.name == known).unwrap();
+                    all[at].search = filter.search.clone();
+                    keep(&all)?;
+                    println!("Changed: {known}  {}", filter.search);
+                }
+                None => {
+                    all.push(filter.clone());
+                    keep(&all)?;
+                    println!("Added: {}  {}", filter.name, filter.search);
+                }
+            }
+        }
+        Some(FiltersAction::Remove { name }) => {
+            let Some(known) = filters::find(&all, &name).map(|known| known.name.clone()) else {
+                return Err(format!(
+                    "there is no filter \"{name}\"; the filters are: {}",
+                    filter_names(&all)
+                ));
+            };
+            all.retain(|filter| filter.name != known);
+            keep(&all)?;
+            println!("Removed: {known}");
+        }
+        Some(FiltersAction::Reset) => {
+            keep(&filters::standard())?;
+            println!("The filters are the standard ones again.");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn write_marked(
     out: &mut dyn Write,
     text: &str,
@@ -1008,6 +1263,21 @@ fn modified_text(info: &EntryInfo) -> String {
 }
 
 fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
+    let filter = match &args.filter {
+        None => String::new(),
+        Some(name) => {
+            let all = filters::load(&paths.filters_file());
+            match filters::find(&all, name) {
+                Some(filter) => filter.search.clone(),
+                None => {
+                    return Err(format!(
+                        "there is no filter \"{name}\"; the filters are: {}",
+                        filter_names(&all)
+                    ))
+                }
+            }
+        }
+    };
     let engine = open(paths, true, false)?;
     if engine.config().roots.is_empty() && engine.status().entries == 0 {
         return Err("nothing is indexed yet; run `anything-cli index <folder>` first".into());
@@ -1033,18 +1303,27 @@ fn cmd_search(paths: DataPaths, args: SearchArgs) -> CmdResult {
     } else {
         build_query(&args.query)
     };
+    let sort = match args.sort {
+        SortArg::Relevance => SortKey::Relevance,
+        SortArg::Name => SortKey::Name,
+        SortArg::Path => SortKey::Path,
+        SortArg::Size => SortKey::Size,
+        SortArg::Modified => SortKey::Modified,
+        SortArg::Type => SortKey::Type,
+    };
+    // With nothing to search for, no result matches better than another:
+    // the newest first, as in the window.
+    let (sort, reverse) = if text.trim().is_empty() && sort == SortKey::Relevance {
+        (SortKey::Modified, !args.reverse)
+    } else {
+        (sort, args.reverse)
+    };
     let request = SearchRequest {
         text,
+        filter,
         options,
-        sort: match args.sort {
-            SortArg::Relevance => SortKey::Relevance,
-            SortArg::Name => SortKey::Name,
-            SortArg::Path => SortKey::Path,
-            SortArg::Size => SortKey::Size,
-            SortArg::Modified => SortKey::Modified,
-            SortArg::Type => SortKey::Type,
-        },
-        reverse: args.reverse,
+        sort,
+        reverse,
     };
     let cancel = AtomicBool::new(false);
     let results = engine

@@ -38,6 +38,14 @@ pub struct Config {
     pub content_threads: usize,
     /// Watch the file system and update the index as files change.
     pub watch: bool,
+    /// Go through all folders for changes without being asked: when the
+    /// program starts, and from time to time while it runs. Without this
+    /// the folders are gone through when the user asks for it, and what is
+    /// in the index is taken as it is until then; a folder that has never
+    /// been gone through to the end still is, once. Changes that happen
+    /// while the program runs are followed all the same, where `watch`
+    /// says so.
+    pub rescan_automatically: bool,
     /// Minutes between full rescans; 0 picks automatically.
     pub rescan_interval_minutes: u64,
     /// Read the text of scanned documents with text recognition (OCR).
@@ -77,6 +85,7 @@ impl Default for Config {
             max_file_size_mb: 256,
             content_threads: 0,
             watch: true,
+            rescan_automatically: true,
             rescan_interval_minutes: 0,
             ocr: true,
             ocr_images: true,
@@ -363,6 +372,11 @@ impl Config {
     }
 }
 
+/// A folder of this name next to the program holds settings and index:
+/// the program is *portable* then, and takes both along wherever it is
+/// carried (see [`DataPaths::beside`]).
+pub const PORTABLE_FOLDER: &str = "anything-data";
+
 /// Where configuration and index data live.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataPaths {
@@ -371,6 +385,32 @@ pub struct DataPaths {
 }
 
 impl DataPaths {
+    /// Where a program keeps its things that was told nothing about it on
+    /// its command line. `program` is the file that is the program to
+    /// whoever starts it (see [`program_file`]).
+    ///
+    /// The environment variables come first, as something that was said.
+    /// Then the folder [`PORTABLE_FOLDER`] next to the program, if there is
+    /// one: a program on a memory stick keeps its index on the stick. Then
+    /// the places the system has for such things.
+    pub fn for_program(program: Option<&Path>) -> DataPaths {
+        let told = ["ANYTHING_CONFIG_DIR", "ANYTHING_DATA_DIR"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some());
+        if !told {
+            if let Some(paths) = program.and_then(DataPaths::beside) {
+                return paths;
+            }
+        }
+        DataPaths::default_locations()
+    }
+
+    /// The portable folder of the program at `program`, if it has one.
+    pub fn beside(program: &Path) -> Option<DataPaths> {
+        let folder = portable_folder(program)?;
+        folder.is_dir().then(|| DataPaths::in_dir(&folder))
+    }
+
     /// Platform default locations, overridable with the environment
     /// variables `ANYTHING_CONFIG_DIR` and `ANYTHING_DATA_DIR`.
     pub fn default_locations() -> DataPaths {
@@ -426,6 +466,81 @@ impl DataPaths {
     pub fn usage_file(&self) -> PathBuf {
         self.config_file.with_file_name("opened.json")
     }
+
+    /// The filters, once they are not the standard ones (see
+    /// [`crate::filters`]). With the settings, like everything that is
+    /// somebody's own doing.
+    pub fn filters_file(&self) -> PathBuf {
+        self.config_file.with_file_name("filters.json")
+    }
+
+    /// The note of where the settings were when they were last used (see
+    /// [`crate::place`]). With the settings: it is about them.
+    pub fn place_file(&self) -> PathBuf {
+        self.config_file.with_file_name("place.json")
+    }
+
+    /// The record of when each folder was last gone through (see
+    /// [`crate::checked`]). With the index: it says how far the index is
+    /// to be trusted, and goes when the index goes.
+    pub fn checked_file(&self) -> PathBuf {
+        self.data_dir.join("checked.json")
+    }
+}
+
+/// Where the portable folder of the program at `program` is, or would be:
+/// next to the program. An application bundle of macOS is the program
+/// there, not the file deep inside it, so the folder is next to the bundle.
+pub fn portable_folder(program: &Path) -> Option<PathBuf> {
+    let folder = program.parent()?;
+    let beside = match bundle_of(program) {
+        Some(bundle) => bundle.parent()?,
+        None => folder,
+    };
+    Some(beside.join(PORTABLE_FOLDER))
+}
+
+/// The application bundle (`Anything.app`) that the executable at
+/// `program` is in: `Anything.app/Contents/MacOS/anything`.
+fn bundle_of(program: &Path) -> Option<&Path> {
+    let programs = program.parent()?;
+    let contents = programs.parent()?;
+    let bundle = contents.parent()?;
+    (programs.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && bundle.extension()? == "app")
+        .then_some(bundle)
+}
+
+/// The file that is this program to whoever starts it: the executable, or
+/// the AppImage that the executable came out of. An image is one file that
+/// unpacks itself into a folder that is gone when the program ends, and
+/// runs the program from there; what stands next to that folder is of no
+/// use to anybody.
+///
+/// The runtime of an image names the image and its folder in the
+/// environment (`APPIMAGE`, `APPDIR`), and every program started from
+/// there inherits both, whatever it is. So they are believed only by a
+/// program that runs from the folder they name.
+pub fn program_file() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        let image = image_of(
+            std::env::var_os("APPIMAGE").map(PathBuf::from),
+            std::env::var_os("APPDIR").map(PathBuf::from),
+            &exe,
+        );
+        if let Some(image) = image {
+            return Some(image);
+        }
+    }
+    Some(exe)
+}
+
+fn image_of(image: Option<PathBuf>, folder: Option<PathBuf>, exe: &Path) -> Option<PathBuf> {
+    let (image, folder) = (image?, folder?.canonicalize().ok()?);
+    let ours = exe.canonicalize().ok()?.starts_with(folder);
+    (ours && image.is_absolute() && image.is_file()).then_some(image)
 }
 
 /// Where the index is kept unless the user says otherwise.
@@ -641,6 +756,81 @@ fn strip_trailing_separator(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_with_a_folder_next_to_it_is_portable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let program = tmp.path().join("tools").join("anything");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        let folder = tmp.path().join("tools").join(PORTABLE_FOLDER);
+        assert_eq!(portable_folder(&program), Some(folder.clone()));
+        // Not while there is no such folder, and not for a file of the name.
+        assert_eq!(DataPaths::beside(&program), None);
+        std::fs::write(&folder, "").unwrap();
+        assert_eq!(DataPaths::beside(&program), None);
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let paths = DataPaths::beside(&program).unwrap();
+        assert_eq!(paths, DataPaths::in_dir(&folder));
+        assert_eq!(paths.config_file, folder.join("config.json"));
+        assert_eq!(paths.data_dir, folder.join("data"));
+    }
+
+    #[test]
+    fn the_portable_folder_of_an_application_bundle_is_next_to_the_bundle() {
+        let program = Path::new("/Volumes/Stick/Anything.app/Contents/MacOS/anything");
+        assert_eq!(
+            portable_folder(program),
+            Some(Path::new("/Volumes/Stick").join(PORTABLE_FOLDER))
+        );
+        let tool = Path::new("/Volumes/Stick/Anything.app/Contents/MacOS/anything-cli");
+        assert_eq!(portable_folder(tool), portable_folder(program));
+        // A folder that only looks a little like one.
+        let program = Path::new("/opt/MacOS/anything");
+        assert_eq!(
+            portable_folder(program),
+            Some(Path::new("/opt/MacOS").join(PORTABLE_FOLDER))
+        );
+    }
+
+    #[test]
+    fn an_image_is_the_program_only_for_what_runs_from_its_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("Anything.AppImage");
+        std::fs::write(&image, "").unwrap();
+        let folder = tmp.path().join("mount");
+        let exe = folder.join("usr/bin/anything-cli");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        let other = tmp.path().join("anything-cli");
+        std::fs::write(&other, "").unwrap();
+
+        let (some_image, some_folder) = (Some(image.clone()), Some(folder.clone()));
+        assert_eq!(
+            image_of(some_image.clone(), some_folder.clone(), &exe),
+            Some(image.clone())
+        );
+        // Started from a program that is an image, and not one itself.
+        assert_eq!(
+            image_of(some_image.clone(), some_folder.clone(), &other),
+            None
+        );
+        assert_eq!(image_of(None, some_folder.clone(), &exe), None);
+        assert_eq!(image_of(some_image, None, &exe), None);
+        assert_eq!(
+            image_of(Some(tmp.path().join("gone.AppImage")), some_folder, &exe),
+            None
+        );
+    }
+
+    #[test]
+    fn settings_from_before_go_through_the_folders_as_before() {
+        let config: Config = serde_json::from_str(r#"{"roots":[],"watch":false}"#).unwrap();
+        assert!(config.rescan_automatically);
+        assert!(!config.watch);
+        let config: Config = serde_json::from_str(r#"{"rescan_automatically":false}"#).unwrap();
+        assert!(!config.rescan_automatically);
+    }
 
     fn sep(s: &str) -> String {
         s.replace('/', std::path::MAIN_SEPARATOR_STR)

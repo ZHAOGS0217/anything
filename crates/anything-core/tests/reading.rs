@@ -83,6 +83,7 @@ fn open(env: &Env, recognition: Recognition) -> Engine {
         read_only: false,
         worker_exe: None,
         live: false,
+        check_now: false,
         recognition,
         file_tables: FileTables::Off,
         online_files: anything_core::engine::OnlineFiles::System,

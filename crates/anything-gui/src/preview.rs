@@ -67,6 +67,8 @@ struct Key {
     /// shown anew.
     content: ContentState,
     query: String,
+    /// The filter that narrowed the search down: its words are marked too.
+    filter: String,
     options: SearchOptions,
 }
 
@@ -263,6 +265,7 @@ impl PreviewPane {
             size: row.info.size,
             content: row.info.content,
             query: set.request.text.clone(),
+            filter: set.request.filter.clone(),
             options: set.request.options,
         };
         if self.key.as_ref() == Some(&key) {

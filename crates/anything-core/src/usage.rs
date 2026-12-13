@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::place::{along, Style};
 use crate::table::{split_path, FileTable};
 
 /// A use counts half after this long: thirty days.
@@ -262,6 +263,31 @@ impl Usage {
         self.resolved = None;
     }
 
+    /// Folders have moved (see [`crate::place`]): the files that were
+    /// opened in them are on record under the paths they have now. Returns
+    /// how many are.
+    pub fn follow(&mut self, followed: &[(String, String)]) -> usize {
+        let mut moved = 0;
+        for at in 0..self.entries.len() {
+            let Some(now) = along(followed, &self.entries[at].path, Style::HERE) else {
+                continue;
+            };
+            // One entry for a path: what is on record under the new one
+            // already stays.
+            if self.by_path.contains_key(&now) {
+                continue;
+            }
+            self.by_path.remove(&self.entries[at].path);
+            self.by_path.insert(now.clone(), at);
+            self.entries[at].path = now;
+            moved += 1;
+        }
+        if moved > 0 {
+            self.changed();
+        }
+        moved
+    }
+
     /// The row an entry's id leads to, if that row is the entry's file.
     fn row_of(entry: &Used, table: &FileTable) -> Option<u32> {
         let row = table.index_of_id(entry.id?)?;
@@ -493,6 +519,31 @@ mod tests {
         assert_eq!(usage.repair(&table), 0);
         assert_eq!(usage.version, version);
         assert!(usage.has_strays(&table));
+    }
+
+    #[test]
+    fn what_was_opened_follows_a_folder_that_moved() {
+        let mut table = table_of(&["a.txt", "b.txt"]);
+        let mut usage = Usage::new();
+        let (a, b) = (row(&mut table, "a.txt"), row(&mut table, "b.txt"));
+        usage.record(&path("a.txt"), Some(table.id(a)), NOW);
+        usage.record(&path("b.txt"), Some(table.id(b)), NOW);
+        usage.record(&sep("/elsewhere/c.txt"), None, NOW);
+        // The file has been opened where the folder is now, too.
+        usage.record(&sep("/stick/docs/b.txt"), None, NOW);
+
+        let followed = vec![(sep("/r"), sep("/stick"))];
+        assert!(table.move_root(&sep("/r"), &sep("/stick")));
+        assert_eq!(usage.follow(&followed), 1);
+        // The row is the one it was, and the id still leads to it.
+        let rows = usage.rows(&table, NOW);
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [a]);
+        // After the record is brought in line, both files are found.
+        usage.repair(&table);
+        let rows = usage.rows(&table, NOW);
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [a, b]);
+        assert_eq!(usage.len(), 4);
+        assert_eq!(usage.follow(&followed), 0);
     }
 
     #[test]

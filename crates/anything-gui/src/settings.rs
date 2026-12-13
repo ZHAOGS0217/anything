@@ -6,6 +6,7 @@ use std::sync::Arc;
 use anything_core::cloudfolders::{self, CloudFolder};
 use anything_core::config::{normalize_excluded_folder, normalize_root, path_is_within, Config};
 use anything_core::engine::{Engine, Status};
+use anything_core::filters::{self, Filter};
 use anything_core::ntfs::FileTableUse;
 use anything_core::ocr::{self, Recognizer};
 use anything_core::text::{format_count, format_size};
@@ -14,7 +15,9 @@ use eframe::egui::{self, RichText, Ui};
 use crate::app::UiState;
 use crate::desktop::hotkey::Hotkey;
 use crate::desktop::{Desktop, HotkeyState, Prefs};
+use crate::icons::{self, Symbol};
 use crate::platform;
+use crate::results::format_time;
 use crate::theme::{Palette, ThemeChoice};
 use crate::update::{self, Updater};
 
@@ -70,21 +73,26 @@ impl FolderPicker {
 const CHOOSE_TO_INDEX: &str = "Choose a folder to index";
 const CHOOSE_TO_EXCLUDE: &str = "Choose a folder to exclude";
 
+/// How wide the button is that takes a filter off the list.
+const REMOVE_WIDTH: f32 = 78.0;
+
 /// The pages of the settings dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Folders,
     Indexing,
+    Filters,
     General,
 }
 
 impl Page {
-    const ALL: [Page; 3] = [Page::Folders, Page::Indexing, Page::General];
+    const ALL: [Page; 4] = [Page::Folders, Page::Indexing, Page::Filters, Page::General];
 
     fn label(self) -> &'static str {
         match self {
             Page::Folders => "Folders",
             Page::Indexing => "Indexing",
+            Page::Filters => "Filters",
             Page::General => "General",
         }
     }
@@ -144,6 +152,14 @@ pub struct SettingsDialog {
     used: Option<usize>,
     /// The user asked for the recent searches to be forgotten.
     forget_searches: bool,
+    /// The filters as they are being changed (see
+    /// `anything_core::filters`).
+    filters: Vec<Filter>,
+    /// The filters as they were saved, until the window has taken them.
+    saved_filters: Option<Vec<Filter>>,
+    /// Put the keyboard into the name of the last filter: it was just
+    /// added.
+    name_new_filter: bool,
 }
 
 impl SettingsDialog {
@@ -168,7 +184,15 @@ impl SettingsDialog {
             link: None,
             used: None,
             forget_searches: false,
+            filters: Vec::new(),
+            saved_filters: None,
+            name_new_filter: false,
         }
+    }
+
+    /// The filters that were saved in the dialog, to be taken once.
+    pub fn take_filters(&mut self) -> Option<Vec<Filter>> {
+        self.saved_filters.take()
     }
 
     /// Whether the recent searches are to be forgotten, asked for in the
@@ -216,6 +240,14 @@ impl SettingsDialog {
         self.recognizer = None;
         self.cloud_folders = cloudfolders::folders();
         self.used = None;
+        self.filters = filters::load(&engine.paths().filters_file());
+        self.name_new_filter = false;
+    }
+
+    /// Open on the filters.
+    pub fn open_filters(&mut self, engine: &Engine, desktop: &Desktop) {
+        self.open(engine, desktop);
+        self.page = Page::Filters;
     }
 
     /// Open on the settings for what is indexed and how: scanned
@@ -365,7 +397,7 @@ impl SettingsDialog {
                 }
                 area.show(ui, |ui| {
                     ui.set_min_height(height);
-                    if read_only && self.page != Page::General {
+                    if read_only && matches!(self.page, Page::Folders | Page::Indexing) {
                         ui.label(
                             RichText::new(
                                 "Another running Anything owns the index, so indexing \
@@ -396,6 +428,7 @@ impl SettingsDialog {
                                 self.exclusions_section(ui, palette);
                             });
                         }
+                        Page::Filters => self.filters_section(ui, palette),
                         Page::General => {
                             self.search_section(ui, program, state, palette);
                             ui.add_space(12.0);
@@ -441,11 +474,23 @@ impl SettingsDialog {
                                 let pending = self.new_excluded.clone();
                                 self.exclude_folder(&pending);
                             }
-                            if read_only {
+                            if self.error.is_none() {
+                                // The filters are not about the index.
+                                let kept = filters::tidy(self.filters.clone());
+                                match filters::save(&engine.paths().filters_file(), &kept) {
+                                    Ok(()) => self.saved_filters = Some(kept),
+                                    Err(e) => {
+                                        self.error = Some(format!("Cannot save the filters: {e}"))
+                                    }
+                                }
+                            }
+                            if self.error.is_some() {
+                                // It is said under the page.
+                            } else if read_only {
                                 // Only what is not about the index changed.
                                 saved = true;
                                 close = true;
-                            } else if self.error.is_none() {
+                            } else {
                                 self.draft.exclude = self
                                     .excludes
                                     .lines()
@@ -837,6 +882,29 @@ impl SettingsDialog {
         );
         ui.checkbox(&mut self.draft.watch, "Update the index as files change")
             .on_hover_text("Changes are picked up within seconds while Anything is running.");
+        ui.checkbox(
+            &mut self.draft.rescan_automatically,
+            "Check all folders for changes at every start, and from time to time",
+        )
+        .on_hover_text(
+            "Anything goes through every indexed folder when it starts, and now and \
+             then while it runs, to find what changed while it was not looking. Only \
+             files that are new or have changed are read.\n\n\
+             Without this the index is taken as it is until you ask: press F5, or \
+             Rescan now below. That suits a large or slow drive, and an index that \
+             is carried about with its drive. A folder you add is still indexed \
+             right away.",
+        );
+        if !self.draft.rescan_automatically {
+            let checked = match status.last_checked {
+                Some(secs) => format!(
+                    "Folders are checked when you ask (F5). Last checked: {}.",
+                    format_time(secs.saturating_mul(1_000_000_000))
+                ),
+                None => "Folders are checked when you ask (F5).".to_string(),
+            };
+            ui.label(small_note(&checked, palette.dim));
+        }
         if cfg!(windows) {
             self.file_table_option(ui, status, palette);
         }
@@ -1246,6 +1314,154 @@ impl SettingsDialog {
                 palette.faint,
             ));
         });
+    }
+}
+
+impl SettingsDialog {
+    /// The filters: a line for each, with its name and what it lets
+    /// through.
+    fn filters_section(&mut self, ui: &mut Ui, palette: &Palette) {
+        section_title(ui, "Filters");
+        ui.label(small_note(
+            "A filter narrows whatever you search for down to a kind of file. \
+             Choose one from the list next to the search box.",
+            palette.dim,
+        ));
+        ui.add_space(4.0);
+        let arrow = ui.spacing().interact_size.y - 6.0;
+        let count = self.filters.len();
+        let name_new = std::mem::take(&mut self.name_new_filter);
+        let (mut remove, mut up, mut down) = (None, None, None);
+        for i in 0..count {
+            // The same name twice: only the first of them would stay.
+            let twice = !self.filters[i].name.trim().is_empty()
+                && filters::find(&self.filters[..i], &self.filters[i].name).is_some();
+            let filter = &mut self.filters[i];
+            ui.push_id(("filter", i), |ui| {
+                ui.horizontal(|ui| {
+                    let name = ui.add(
+                        egui::TextEdit::singleline(&mut filter.name)
+                            .hint_text("Name")
+                            .desired_width(130.0),
+                    );
+                    if name_new && i + 1 == count {
+                        name.request_focus();
+                        name.scroll_to_me(None);
+                    }
+                    // From left to right, so that the Tab key goes from
+                    // the name to what the filter lets through.
+                    let buttons = REMOVE_WIDTH + 2.0 * arrow + 3.0 * ui.spacing().item_spacing.x;
+                    // The size of the whole field, its frame included: a
+                    // row that is wider than the page makes the page wider.
+                    ui.add_sized(
+                        [
+                            (ui.available_width() - buttons).max(60.0),
+                            ui.spacing().interact_size.y,
+                        ],
+                        egui::TextEdit::singleline(&mut filter.search)
+                            .hint_text("What it lets through, such as ext:mp4;mkv")
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    if ui
+                        .add_enabled_ui(i > 0, |ui| {
+                            icons::symbol_button(ui, Symbol::Up, arrow, false)
+                        })
+                        .inner
+                        .on_hover_text("Further up in the list")
+                        .clicked()
+                    {
+                        up = Some(i);
+                    }
+                    if ui
+                        .add_enabled_ui(i + 1 < count, |ui| {
+                            icons::symbol_button(ui, Symbol::Down, arrow, false)
+                        })
+                        .inner
+                        .on_hover_text("Further down in the list")
+                        .clicked()
+                    {
+                        down = Some(i);
+                    }
+                    if ui
+                        .add_sized(
+                            [REMOVE_WIDTH, ui.spacing().interact_size.y],
+                            egui::Button::new("Remove").small(),
+                        )
+                        .on_hover_text("Take this filter off the list")
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                });
+                if twice {
+                    ui.label(small_note(
+                        "Another filter has this name already.",
+                        palette.warning,
+                    ));
+                }
+                for problem in filter.problems() {
+                    ui.label(small_note(&problem, palette.warning));
+                }
+            });
+        }
+        if let Some(i) = remove {
+            self.filters.remove(i);
+        } else if let Some(i) = up {
+            self.filters.swap(i, i - 1);
+        } else if let Some(i) = down {
+            self.filters.swap(i, i + 1);
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Add filter").clicked() {
+                self.filters.push(Filter::default());
+                self.name_new_filter = true;
+            }
+            if ui
+                .add_enabled(
+                    self.filters != filters::standard(),
+                    egui::Button::new("Restore the standard filters"),
+                )
+                .on_hover_text("The filters Anything comes with, and no others")
+                .clicked()
+            {
+                self.filters = filters::standard();
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(small_note(
+            "What a filter lets through is written like a search, and may be \
+             anything a search may be:",
+            palette.dim,
+        ));
+        egui::Grid::new("filter-examples")
+            .num_columns(2)
+            .spacing([14.0, 2.0])
+            .show(ui, |ui| {
+                for (search, meaning) in [
+                    (
+                        "type:video",
+                        "a kind of file: document, image, audio, video, archive, code, …",
+                    ),
+                    ("ext:mp4;mkv", "only these extensions"),
+                    ("ext:sfv;par;par2", "parity and checksum files"),
+                    ("type:image size:>1mb", "pictures larger than 1 MB"),
+                    (
+                        "type:document modified:30d",
+                        "documents changed in the last 30 days",
+                    ),
+                    ("folder:", "folders only"),
+                ] {
+                    ui.label(
+                        RichText::new(search)
+                            .monospace()
+                            .size(12.0)
+                            .color(palette.dim),
+                    );
+                    ui.label(small_note(meaning, palette.faint));
+                    ui.end_row();
+                }
+            });
     }
 }
 
