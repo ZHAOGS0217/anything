@@ -3,8 +3,9 @@
 //!
 //! A filter is a name and a piece of the search language (see
 //! [`crate::query`]): `type:video`, `ext:mp4;mkv`, `ext:sfv;par;par2`,
-//! `type:image size:>1mb`. While one is chosen, a file is a result only if
-//! it matches the filter as well as what was typed.
+//! `type:image size:>1mb`, `folder:/mnt/video ext:avi`, `type:audio
+//! ext:!wav`. While one is chosen, a file is a result only if it matches
+//! the filter as well as what was typed.
 //!
 //! The program comes with a few ([`standard`]). They are a list like any
 //! other: each can be changed or removed, and others added. The list is
@@ -197,6 +198,22 @@ mod tests {
         let problems = Filter::new("Ships", "type:spaceship").problems();
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("spaceship"), "{problems:?}");
+        // Files in a folder, kinds of files, and all but some of them.
+        for search in [
+            "folder:/mnt/video ext:avi",
+            r"folder:C:\Videos;D:\Films type:video",
+            "folder:~/Music;~/Videos;!~/Videos/tmp type:audio;video",
+            "type:audio ext:!wav",
+            "type:audio AND NOT ext:wav OR ext:flac",
+        ] {
+            let problems = Filter::new("Mine", search).problems();
+            assert_eq!(problems, Vec::<String>::new(), "{search}");
+        }
+        // Folders that are to have an extension: the files in a folder
+        // are what was meant, and how to ask for them is said.
+        let problems = Filter::new("Films", "folder:video ext:avi").problems();
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("write its path"), "{problems:?}");
     }
 
     #[test]

@@ -76,10 +76,11 @@ PowerPoint, OpenDocument, RTF, e-books, web pages, plain text and source code
 - **Remembers your searches.** `↑` in the search box brings back what you
   searched for before, and a search you need again and again can be saved.
 - **Powerful when you need it.** Phrases, wildcards, regular expressions,
-  exclusions, and filters for type, extension, size and date.
+  exclusions, and filters for type, extension, size, date and folder.
 - **One click for a kind of file.** A list next to the search box narrows
   any search down to documents, images, audio, video — or to a filter of
-  your own, such as "only `mp4` and `mkv`".
+  your own, such as "only `mp4` and `mkv`" or "only what is in
+  `/mnt/video`".
 - **Private.** Everything stays on your computer, what it remembers about
   your searches included. The one thing Anything ever asks the network is
   which version is the newest, and that can be switched off.
@@ -232,16 +233,19 @@ Then just type.
 | `report 2023` | files with both words in their name, folder or text |
 | `"annual report"` | the exact phrase |
 | `budget \| forecast` | either word (`OR` works too); a filter can be one of the two: `invoice \| ext:xlsx` |
-| `report -draft` | "report" but not "draft" (`!draft` works too) |
+| `report -draft` | "report" but not "draft" (`!draft` and `NOT draft` work too) |
 | `rep*t` `b?dget` `*.pdf` | wildcards: `*` any characters, `?` one character; they match a whole word or a whole file name |
 | `src/main` | a term with a path separator matches the full path |
 | `ext:pdf` `ext:doc;docx` | only these file extensions |
-| `type:spreadsheet` | a kind of file: `folder`, `document`, `pdf`, `spreadsheet`, `presentation`, `text`, `code`, `image`, `audio`, `video`, `archive`, `executable`, `ebook` |
+| `type:spreadsheet` `type:audio;video` | a kind of file, or several: `folder`, `document`, `pdf`, `spreadsheet`, `presentation`, `text`, `code`, `image`, `audio`, `video`, `archive`, `executable`, `ebook` |
+| `ext:!wav` `type:!folder` | all but these: a value after `!` is left out, as in `type:audio ext:!wav`. So it is in the other filters: `name:!draft`, `size:!empty` |
 | `name:invoice` | in the file name only |
 | `path:projects` | anywhere in the full path (`in:` works too) |
 | `content:invoice` | in the text only (`text:` works too) |
 | `regex:^IMG_\d+` | a regular expression |
-| `folder:` `file:` | only folders, only files |
+| `folder:` `file:` | only folders, only files; with a name, those of that name: `folder:src`, `file:main;lib` |
+| `folder:/mnt/video` | only what is in that folder, or in a folder inside it: `folder:/mnt/video ext:avi`; see [Searching in a folder](#searching-in-a-folder) |
+| `folder:~/Music;~/Videos` | in one of several folders; one after `!` is left out: `folder:~/Videos;!~/Videos/tmp` |
 | `size:>10mb` `size:1kb..5mb` | by size (also `empty`, `tiny`, `small`, `medium`, `large`, `huge`, `gigantic`) |
 | `modified:today` `dm:7d` | by date: `today`, `yesterday`, `thisweek`, `lastmonth`, `3d`, `2w`, `6m`, `1y` |
 | `modified:2024-03` `modified:2024-01..2024-06` | a day, month or year, or a range |
@@ -260,12 +264,54 @@ The buttons next to the search box change that:
 Click a column header to sort by name, folder, size or date; click again to
 reverse, and a third time to return to sorting by relevance.
 
+`AND`, `OR` and `NOT` are operators in capital letters only: `budget AND
+NOT draft` is `budget -draft`, while `this and that` looks for three
+words. Words next to one another are and-ed as it is, so `AND` only says
+what was meant anyway; each alternative is one word or one filter, so
+`type:audio ext:mp3 | ext:flac` is the audio files that are either.
+
+A filter and its value are written without a space between them:
+`type:video`, not `type: video`, which looks for the word "video".
+Anything says so when it sees the one where the other was likely meant.
+
+### Searching in a folder
+
+`folder:` with a path after it lets through only what is in that folder:
+its files, its folders, and what those hold in turn. `folder:/mnt/video
+ext:avi` lists the AVI files there and nowhere else — on Windows,
+`folder:D:\Video ext:avi`.
+
+- The path is taken folder name by folder name, and upper and lower case
+  count for as little as elsewhere: `/mnt/video2` is another folder, and
+  so is `/backup/mnt/video`.
+- `~` is your home folder: `folder:~/Music`.
+- A path with spaces in it goes in quotes: `folder:"/mnt/my films"`.
+- `*` and `?` stand for characters of one folder name:
+  `folder:/mnt/vid*`, `folder:~/Projects/*/src`.
+- A path that does not begin at the top — with `/`, `~` or a drive — is
+  the end of a path, wherever the folder is: `folder:projects/atlas` is
+  every folder `atlas` in a folder `projects`, and `folder:video/` every
+  folder named `video`.
+- Several folders are separated by `;`, and a folder after `!` is left
+  out: `folder:~/Music;~/Videos;!~/Videos/tmp`. `-folder:/mnt/video` (or
+  `folder:!/mnt/video`) is everything that is not in there.
+- A folder that is not in the index — mistyped, or on a drive that was
+  never added under **Settings → Folders** — holds nothing to find, and
+  Anything says that there is no such folder.
+
+Without a path — `folder:video`, with no `/` or `\` in it — what follows
+is a folder's *name*, and what is listed are the folders of that name, not
+what they hold. A folder has no extension and no size, so `folder:video
+ext:avi` can find nothing; Anything says so, and how the files in a folder
+are asked for.
+
 ### Filters
 
 The list next to the search box — it says **Everything** until you choose
 from it — narrows whatever you search for down to a kind of file:
 **Documents**, **Images**, **Audio**, **Video**, **Archives** or
-**Folders**. Type `holiday`, choose **Video**, and only the videos among
+**Folders** — or, with a filter of your own, to what is in a folder. Type
+`holiday`, choose **Video**, and only the videos among
 the results are left; with nothing typed, a filter lists everything it
 lets through, the newest first. **Everything** takes the filter off
 again.
@@ -284,9 +330,17 @@ search may be:
 | --- | --- |
 | videos, but only the two kinds you keep | `ext:mp4;mkv` |
 | parity and checksum files | `ext:sfv;par;par2` |
+| music and films together | `type:audio;video` |
+| music, without the recordings | `type:audio ext:!wav` |
 | photos, and no icons | `type:image size:>1mb` |
 | what you worked on lately | `type:document modified:30d` |
-| one project | `path:projects/atlas` |
+| the films on one drive, and no others | `folder:/mnt/video ext:avi;mkv;mp4` |
+| two folders, without one that is in them | `folder:~/Music;~/Videos;!~/Videos/tmp` |
+| one project, wherever it is kept | `folder:projects/atlas` |
+
+A filter that is a folder narrows a search down to that folder (see
+[Searching in a folder](#searching-in-a-folder)): with it on, whatever you
+type is looked for there and nowhere else, in names and in contents.
 
 **Add filter** adds a line, the arrows put a filter further up or down in
 the list, **Remove** takes it off, and the filters that Anything comes
@@ -997,9 +1051,12 @@ anything-cli search -c '"net revenue"' ext:pdf   # contents only, an exact phras
 anything-cli search -n -- '*.xlsx' -draft    # names only; `--` lets a term start with `-`
 anything-cli search budget --json            # machine-readable output
 anything-cli search budget -p | xargs -d '\n' ls -l   # paths only, for scripts
+anything-cli search holiday folder:/mnt/video ext:avi   # in one folder only (and the folders in it)
+anything-cli search 'type:audio;video' 'ext:!wav' -- -draft   # several kinds, all but one extension
 anything-cli search --filter video holiday   # only what a filter lets through; without words, all of it
 anything-cli filters                         # list the filters
 anything-cli filters add Parity 'ext:sfv;par;par2'   # add one of your own, or change one; `filters remove`, `filters reset`
+anything-cli filters add Films 'folder:/mnt/video' 'ext:avi;mkv'   # a filter for what is in a folder
 anything-cli status                          # what is indexed
 anything-cli roots                           # list, add or remove indexed folders
 anything-cli exclude add ~/Documents/Archive # leave a folder out of the index, with everything in it

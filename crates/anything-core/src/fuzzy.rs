@@ -390,7 +390,8 @@ fn plain_text(atom: &Atom) -> Option<(&str, Scope)> {
     }
 }
 
-fn text_atom(text: String, scope: Scope) -> Atom {
+/// A plain term; `is_dir` as in [`Atom`].
+fn text_atom(text: String, scope: Scope, is_dir: Option<bool>) -> Atom {
     Atom {
         negated: false,
         kind: AtomKind::Text {
@@ -399,6 +400,7 @@ fn text_atom(text: String, scope: Scope) -> Atom {
             quoted: false,
             open_quote: false,
         },
+        is_dir,
     }
 }
 
@@ -468,7 +470,7 @@ impl Lookup<'_> {
         };
         let query = Query {
             groups: vec![Group {
-                alts: vec![text_atom(word.text.clone(), scope)],
+                alts: vec![text_atom(word.text.clone(), scope, None)],
             }],
             warnings: Vec::new(),
         };
@@ -633,7 +635,11 @@ pub fn correct(
                     );
                 }
             }
-            alts.extend(texts.into_iter().map(|text| text_atom(text, scope)));
+            alts.extend(
+                texts
+                    .into_iter()
+                    .map(|text| text_atom(text, scope, atom.is_dir)),
+            );
         }
         group.alts = alts;
     }

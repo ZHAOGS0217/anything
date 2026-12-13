@@ -25,8 +25,16 @@
 //!   `Budget 2026.xlsx`, as it finds the word in a document's text).
 //! * Alternatives (`a | b`) are satisfied by any one of them, whatever its
 //!   kind: `report | *.jpg` lists the reports and the pictures.
+//! * `folder:/mnt/video` lets through what is in that folder: what the
+//!   folder holds and what the folders inside it hold, not the folder
+//!   itself. The path is compared folder name by folder name, so
+//!   `/mnt/video2` is another folder. A path that begins with a separator
+//!   or a drive is read from the top; any other (`projects/atlas`,
+//!   `video/`) is the end of a folder's path, wherever the folder is. `~`
+//!   is the home folder, and `*` and `?` stand for characters of one
+//!   folder name.
 
-use std::path::MAIN_SEPARATOR;
+use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use memchr::memmem;
@@ -34,7 +42,7 @@ use rayon::prelude::*;
 
 use crate::filetypes::Category;
 use crate::query::{Atom, AtomKind, Query, Range, Scope, SearchMode, SearchOptions};
-use crate::table::FileTable;
+use crate::table::{DirRec, FileTable};
 use crate::text::{fold, is_word_char};
 use crate::textmatch::TokenGlob;
 
@@ -91,11 +99,16 @@ enum Pred {
     Size(Range<u64>),
     Modified(Range<i64>),
     IsDir(bool),
+    /// For every directory: is what it holds in one of the folders that
+    /// were asked for, and in none of those that were left out?
+    In(Vec<bool>),
     Never,
 }
 
 struct EntryAtom {
     negated: bool,
+    /// Only a folder, or only a file, can match (`folder:src`).
+    is_dir: Option<bool>,
     pred: Pred,
 }
 
@@ -347,6 +360,7 @@ impl EntryExpr {
                 }
                 alts.push(EntryAtom {
                     negated: atom.negated,
+                    is_dir: atom.is_dir,
                     pred,
                 });
             }
@@ -386,7 +400,10 @@ impl EntryExpr {
             // Satisfied by a term found in a parent folder.
             let mut by_folder = false;
             for atom in group {
-                let (matched, name_pos) = self.eval_pred(&atom.pred, table, idx);
+                let (matched, name_pos) = match atom.is_dir {
+                    Some(wanted) if table.is_dir(idx) != wanted => (false, None),
+                    _ => self.eval_pred(&atom.pred, table, idx),
+                };
                 if atom.negated {
                     by_entry |= !matched;
                     continue;
@@ -488,6 +505,7 @@ impl EntryExpr {
             Pred::Size(range) => (!table.is_dir(idx) && range.contains(table.size(idx)), None),
             Pred::Modified(range) => (range.contains(table.mtime(idx)), None),
             Pred::IsDir(want) => (table.is_dir(idx) == *want, None),
+            Pred::In(dirs) => (dirs[table.parent(idx) as usize], None),
             Pred::Never => (false, None),
         }
     }
@@ -618,10 +636,10 @@ pub fn atom_is_content_evaluable(atom: &Atom, default_scope: Scope) -> bool {
     }
 }
 
-fn compile_atom(
+fn compile_atom<'t>(
     atom: &Atom,
     options: &SearchOptions,
-    table: &FileTable,
+    table: &'t FileTable,
     side: Side,
     resolve: &dyn Fn(Scope) -> Scope,
     allow_dir_match: bool,
@@ -736,8 +754,163 @@ fn compile_atom(
         AtomKind::Size(range) => Pred::Size(*range),
         AtomKind::Modified(range) => Pred::Modified(*range),
         AtomKind::IsDir(want) => Pred::IsDir(*want),
+        AtomKind::In { any, none } => {
+            let exact = options.match_case;
+            let home = home_folder();
+            let mut places = |places: &[String]| {
+                places_regex(places, home.as_deref(), exact).unwrap_or_else(|e| {
+                    warnings.push(format!(
+                        "Cannot understand the folders: {}",
+                        first_line(&e.to_string())
+                    ));
+                    None
+                })
+            };
+            let wanted = places(any);
+            let unwanted = places(none);
+            let path_of = |dir: &'t DirRec| -> &'t str {
+                if exact {
+                    &dir.path
+                } else {
+                    &dir.key
+                }
+            };
+            if !atom.negated {
+                // A folder that is not in the index holds nothing, which
+                // looks like a folder that holds nothing of the kind: a
+                // name that is mistyped, or a drive that was never added.
+                for place in any {
+                    let known = places_regex(std::slice::from_ref(place), home.as_deref(), exact)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|place| {
+                            table
+                                .dirs()
+                                .par_iter()
+                                .any(|dir| !dir.deleted && place.is_match(path_of(dir)))
+                        });
+                    if !known {
+                        warnings.push(format!(
+                            "There is no folder \u{201c}{place}\u{201d} in the index."
+                        ));
+                    }
+                }
+            }
+            if wanted.is_none() && !any.is_empty() {
+                // Asked to be somewhere, and nowhere is meant.
+                return Pred::Never;
+            }
+            let dirs = table
+                .dirs()
+                .par_iter()
+                .map(|dir| {
+                    let path = path_of(dir);
+                    wanted.as_ref().is_none_or(|places| places.is_match(path))
+                        && !unwanted
+                            .as_ref()
+                            .is_some_and(|places| places.is_match(path))
+                })
+                .collect();
+            Pred::In(dirs)
+        }
         AtomKind::Never => Pred::Never,
     }
+}
+
+/// The home folder of whoever searches, for `folder:~/Music`.
+fn home_folder() -> Option<String> {
+    let dirs = directories::BaseDirs::new()?;
+    Some(dirs.home_dir().to_str()?.to_string())
+}
+
+/// One expression for the folders `places` as they were typed (see
+/// [`AtomKind::In`]): it matches the path of each of them and of every
+/// folder inside one. `None` if none of them is a folder at all.
+///
+/// The paths it is matched against are those of the table: folded unless
+/// `exact`, with the separator of this system, and without one at the end
+/// (but for a root such as `/` or `C:\`).
+fn places_regex(
+    places: &[String],
+    home: Option<&str>,
+    exact: bool,
+) -> Result<Option<regex::Regex>, regex::Error> {
+    let places: Vec<String> = places
+        .iter()
+        .filter_map(|place| place_pattern(place, home, exact))
+        .collect();
+    if places.is_empty() {
+        return Ok(None);
+    }
+    regex::RegexBuilder::new(&format!("(?:{})", places.join("|")))
+        .size_limit(8 << 20)
+        .build()
+        .map(Some)
+}
+
+/// The expression for one folder; see [`places_regex`].
+fn place_pattern(place: &str, home: Option<&str>, exact: bool) -> Option<String> {
+    let in_home;
+    let place = match (place.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(is_separator) => {
+            in_home = format!("{home}{rest}");
+            in_home.as_str()
+        }
+        _ => place,
+    };
+    let separator = regex::escape(MAIN_SEPARATOR_STR);
+    let mut names = place
+        .split(is_separator)
+        .filter(|name| !name.is_empty() && *name != ".")
+        .peekable();
+    let drive = names.peek().is_some_and(
+        |name| matches!(name.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()),
+    );
+    let mut pattern = String::new();
+    if place.starts_with(is_separator) {
+        // From the top: of the file system, of a share, or (on Windows,
+        // where a path without a drive is one of any drive) of a drive.
+        pattern.push('^');
+        if cfg!(windows) {
+            pattern.push_str("(?:[a-zA-Z]:)?");
+        }
+        pattern.push_str(&separator);
+        if names.peek().is_none() {
+            return Some(pattern);
+        }
+        pattern.push_str(&format!("(?:{separator})*"));
+    } else if drive {
+        pattern.push('^');
+    } else if names.peek().is_some() {
+        // The end of a path, wherever it begins.
+        pattern.push_str(&format!("(?:^|{separator})"));
+    } else {
+        return None;
+    }
+    for (at, name) in names.enumerate() {
+        if at > 0 {
+            pattern.push_str(&separator);
+        }
+        let name = if exact { name.to_string() } else { fold(name) };
+        let mut literal = String::new();
+        for c in name.chars() {
+            match c {
+                '*' | '?' => {
+                    pattern.push_str(&regex::escape(&literal));
+                    literal.clear();
+                    pattern.push_str(&format!("[^{separator}]"));
+                    if c == '*' {
+                        pattern.push('*');
+                    }
+                }
+                c => literal.push(c),
+            }
+        }
+        pattern.push_str(&regex::escape(&literal));
+    }
+    // The folder itself, or one further in: not one whose name goes on.
+    pattern.push_str(&format!("(?:{separator}|$)"));
+    Some(pattern)
 }
 
 fn first_line(s: &str) -> &str {
@@ -1069,6 +1242,251 @@ mod tests {
         assert_eq!(search(&t, "ext:nosuchext"), Vec::<String>::new());
     }
 
+    /// Folders of films and of music, some of them in one another.
+    fn media() -> FileTable {
+        table(&[
+            ("Video/a.avi", 1, 1),
+            ("Video/clips/b.avi", 1, 1),
+            ("Video/tmp/f.avi", 1, 1),
+            ("Video2/c.avi", 1, 1),
+            ("Music/d.mp3", 1, 1),
+            ("Music/Video/e.avi", 1, 1),
+        ])
+    }
+
+    #[test]
+    fn a_folder_with_a_path_is_where_to_look() {
+        let t = media();
+        // What the folder holds, and what the folders inside it hold: not
+        // the folder of the same name elsewhere, nor one whose name goes on.
+        assert_eq!(
+            sorted(search(&t, "folder:/r/Video ext:avi")),
+            ["a.avi", "b.avi", "f.avi"]
+        );
+        // Not the folder itself.
+        assert_eq!(
+            sorted(search(&t, "folder:/r/Video")),
+            ["a.avi", "b.avi", "clips", "f.avi", "tmp"]
+        );
+        // However the path is written.
+        for same in [
+            "folder:/r/Video/",
+            r"folder:\r\Video",
+            "folder:/r//Video",
+            "folder:/r/./Video",
+            "folder:/R/VIDEO",
+            r#"folder:"/r/Video""#,
+        ] {
+            assert_eq!(
+                sorted(search(&t, &format!("{same} ext:avi"))),
+                ["a.avi", "b.avi", "f.avi"],
+                "{same}"
+            );
+        }
+        // A part of a name is not the folder.
+        assert_eq!(search(&t, "folder:/r/Vide ext:avi"), Vec::<String>::new());
+        assert_eq!(search(&t, "folder:/Video ext:avi"), Vec::<String>::new());
+        // With what else is searched for.
+        assert_eq!(search(&t, "folder:/r/Video clips"), ["clips"]);
+        assert_eq!(sorted(search(&t, "folder:/r/Video b")), ["b.avi"]);
+        // The folder everything is in.
+        for all in ["folder:/r", "folder:/"] {
+            assert_eq!(search(&t, &format!("{all} ext:avi")).len(), 5, "{all}");
+        }
+        // Upper and lower case, when they are to be matched exactly.
+        let exact = SearchOptions {
+            match_case: true,
+            ..names_mode()
+        };
+        assert_eq!(
+            search_with(&t, "folder:/r/video ext:avi", exact),
+            Vec::<String>::new()
+        );
+        assert_eq!(search_with(&t, "folder:/r/Video ext:avi", exact).len(), 3);
+    }
+
+    #[test]
+    fn a_folder_wherever_it_is() {
+        let t = media();
+        // The end of a path: every folder named so.
+        assert_eq!(
+            sorted(search(&t, "folder:video/ ext:avi")),
+            ["a.avi", "b.avi", "e.avi", "f.avi"]
+        );
+        assert_eq!(search(&t, "folder:music/video ext:avi"), ["e.avi"]);
+        assert_eq!(search(&t, "folder:video/tmp ext:avi"), ["f.avi"]);
+        assert_eq!(search(&t, "folder:ideo/ ext:avi"), Vec::<String>::new());
+        assert_eq!(search(&t, "folder:./ ext:avi"), Vec::<String>::new());
+        // Wildcards stand for characters of one folder name.
+        assert_eq!(
+            sorted(search(&t, "folder:/r/Vid* ext:avi")),
+            ["a.avi", "b.avi", "c.avi", "f.avi"]
+        );
+        assert_eq!(search(&t, "folder:/r/Video? ext:avi"), ["c.avi"]);
+        assert_eq!(search(&t, "folder:/*/tmp ext:avi"), Vec::<String>::new());
+        assert_eq!(search(&t, "folder:/r/*/tmp ext:avi"), ["f.avi"]);
+        assert_eq!(
+            sorted(search(&t, "folder:*/video ext:avi")),
+            ["a.avi", "b.avi", "e.avi", "f.avi"]
+        );
+    }
+
+    #[test]
+    fn several_folders_and_folders_left_out() {
+        let t = media();
+        assert_eq!(
+            sorted(search(&t, "folder:/r/Video2;/r/Music file:")),
+            ["c.avi", "d.mp3", "e.avi"]
+        );
+        assert_eq!(
+            sorted(search(&t, "folder:/r/Video;!/r/Video/tmp ext:avi")),
+            ["a.avi", "b.avi"]
+        );
+        assert_eq!(
+            sorted(search(&t, "folder:!/r/Video ext:avi")),
+            ["c.avi", "e.avi"]
+        );
+        assert_eq!(
+            sorted(search(&t, "-folder:/r/Video ext:avi")),
+            ["c.avi", "e.avi"]
+        );
+        assert_eq!(
+            sorted(search(&t, "ext:avi NOT folder:/r/Video;/r/Video2")),
+            ["e.avi"]
+        );
+        assert_eq!(
+            sorted(search(&t, "folder:!tmp/;!clips/ ext:avi")),
+            ["a.avi", "c.avi", "e.avi"]
+        );
+        // As alternatives.
+        assert_eq!(
+            sorted(search(&t, "folder:/r/Video2 | folder:/r/Music/Video | mp3")),
+            ["c.avi", "d.mp3", "e.avi"]
+        );
+        // A folder that is not there holds nothing, and leaves nothing out.
+        assert_eq!(search(&t, "folder:/r/Films"), Vec::<String>::new());
+        assert_eq!(search(&t, "folder:!/r/Films ext:avi").len(), 5);
+    }
+
+    #[test]
+    fn a_folder_that_is_not_in_the_index_is_said_to_be_missing() {
+        let t = media();
+        let warnings = |q: &str| {
+            let query = parse(q, &names_mode(), NOW);
+            EntryExpr::compile(&query, &names_mode(), &t, Side::Names, NOW_NS).warnings
+        };
+        assert_eq!(
+            warnings("folder:/r/Films ext:avi"),
+            ["There is no folder \u{201c}/r/Films\u{201d} in the index."]
+        );
+        // Each that is missing, as it was written.
+        assert_eq!(
+            warnings("folder:/r/Video;/r/Vidoe;films/;~/nowhere/at/all"),
+            [
+                "There is no folder \u{201c}/r/Vidoe\u{201d} in the index.",
+                "There is no folder \u{201c}films/\u{201d} in the index.",
+                "There is no folder \u{201c}~/nowhere/at/all\u{201d} in the index.",
+            ]
+        );
+        assert_eq!(warnings("folder:./").len(), 1);
+        // Folders that are there, a folder that holds only folders, the
+        // folder all of them are in, and one above that.
+        for known in [
+            "folder:/r/Video",
+            "folder:/r/Video;music/",
+            "folder:/r/Vid*",
+            "folder:/r/video/TMP",
+            "folder:/r",
+            "folder:/",
+        ] {
+            assert_eq!(warnings(known), Vec::<String>::new(), "{known}");
+        }
+        // Nothing is said about a folder that is to be left out.
+        for left_out in [
+            "folder:!/r/Films",
+            "-folder:/r/Films",
+            "folder:/r;!/r/Films",
+        ] {
+            assert_eq!(warnings(left_out), Vec::<String>::new(), "{left_out}");
+        }
+    }
+
+    #[test]
+    fn folders_and_files_by_name() {
+        let t = media();
+        assert_eq!(
+            sorted(search(&t, "folder:video")),
+            ["Video", "Video", "Video2"]
+        );
+        assert_eq!(
+            sorted(search(&t, "folder:video;music")),
+            ["Music", "Video", "Video", "Video2"]
+        );
+        assert_eq!(
+            sorted(search(&t, "folder:video;!video2")),
+            ["Video", "Video"]
+        );
+        assert_eq!(
+            sorted(search(&t, "folder:vid*2;cl?ps")),
+            ["Video2", "clips"]
+        );
+        assert_eq!(search(&t, "file:video"), Vec::<String>::new());
+        assert_eq!(sorted(search(&t, "file:mp3;c.")), ["c.avi", "d.mp3"]);
+        // Everything but the folders of that name: the files are left.
+        assert_eq!(
+            sorted(search(&t, "-folder:video video")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            sorted(search(&t, "-folder:video -ext:avi")),
+            ["Music", "clips", "d.mp3", "tmp"]
+        );
+        assert_eq!(
+            sorted(search(&t, "folder:!video;!music -ext:avi")),
+            ["clips", "d.mp3", "tmp"]
+        );
+        // A folder by its name, or something else altogether.
+        assert_eq!(sorted(search(&t, "mp3 | folder:tmp")), ["d.mp3", "tmp"]);
+        assert_eq!(sorted(search(&t, "folder:tmp | mp3")), ["d.mp3", "tmp"]);
+        // A folder of some name in a folder of another.
+        assert_eq!(search(&t, "folder:video music"), ["Video"]);
+    }
+
+    #[test]
+    fn places_as_expressions() {
+        let matches = |place: &str, path: &str| {
+            let places = [place.to_string()];
+            places_regex(&places, Some(&sep("/home/ann")), false)
+                .unwrap()
+                .is_some_and(|re| re.is_match(&sep(path)))
+        };
+        assert!(matches("/mnt/video", "/mnt/video"));
+        assert!(matches("/mnt/video", "/mnt/video/2024/may"));
+        assert!(!matches("/mnt/video", "/mnt/video2"));
+        assert!(!matches("/mnt/video", "/mnt"));
+        assert!(!matches("/mnt/video", "/backup/mnt/video"));
+        // The home folder.
+        assert!(matches("~", "/home/ann"));
+        assert!(matches("~/music", "/home/ann/music/live"));
+        assert!(!matches("~/music", "/home/ben/music"));
+        assert!(!matches("~music", "/home/ann/music"));
+        // Not from the top.
+        assert!(matches("ann/music", "/home/ann/music"));
+        assert!(matches("music/", "/home/ann/music/live"));
+        assert!(!matches("nn/music", "/home/ann/music"));
+        assert!(!matches("ann/mus", "/home/ann/music"));
+        // What an expression would take for its own is taken as it is.
+        assert!(matches("/a+b/(c)", "/a+b/(c)/d"));
+        assert!(!matches("/a.b", "/axb"));
+        // Nothing to be in.
+        for nowhere in ["", ".", "./"] {
+            let places = [nowhere.to_string()];
+            assert!(places_regex(&places, None, false).unwrap().is_none());
+        }
+        // Without a home folder, `~` is a name like any other.
+        assert!(place_pattern("~/music", None, false).is_some());
+    }
+
     #[test]
     fn wildcards() {
         let t = sample();
@@ -1257,14 +1675,31 @@ mod tests {
     fn content_filter_side_keeps_only_entry_constraints() {
         let t = sample();
         let options = SearchOptions::default();
-        let query = parse("report ext:docx -draft name:final", &options, NOW);
-        let expr = EntryExpr::compile(&query, &options, &t, Side::ContentFilter, NOW_NS);
+        let matching = |query: &str| -> Vec<String> {
+            let query = parse(query, &options, NOW);
+            let expr = EntryExpr::compile(&query, &options, &t, Side::ContentFilter, NOW_NS);
+            (0..t.len() as u32)
+                .filter(|&i| expr.eval(&t, i).is_some())
+                .map(|i| t.name(i).to_string())
+                .collect()
+        };
         // "report" is enforced by the content index; the rest is checked here.
-        let matching: Vec<String> = (0..t.len() as u32)
-            .filter(|&i| expr.eval(&t, i).is_some())
-            .map(|i| t.name(i).to_string())
-            .collect();
-        assert_eq!(matching, ["Report Final.docx"]);
+        assert_eq!(
+            matching("report ext:docx -draft name:final"),
+            ["Report Final.docx"]
+        );
+        // So is where a file is.
+        assert_eq!(
+            matching("report folder:/r/Work;/r/src;!/r/src/lib"),
+            [
+                "Report Final.docx",
+                "report-draft.docx",
+                "Budget.XLSX",
+                "Résumé.pdf",
+                "main.rs",
+                "lib"
+            ]
+        );
     }
 
     #[test]

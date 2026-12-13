@@ -279,9 +279,14 @@ fn filter_query(request: &SearchRequest, now: Now) -> Query {
 fn narrowed(query: &Query, filter: &Query) -> Query {
     let mut narrowed = query.clone();
     narrowed.groups.extend(filter.groups.iter().cloned());
-    for warning in &filter.warnings {
-        if !narrowed.warnings.contains(warning) {
-            narrowed.warnings.push(warning.clone());
+    // What only the two together cannot mean is said as well: a filter of
+    // folders (`folder:`) with `ext:avi` typed under it. What one of them
+    // cannot mean alone, it has said or kept to itself already.
+    let alone = query.contradiction().or(filter.contradiction());
+    let between = narrowed.contradiction().filter(|_| alone.is_none());
+    for warning in filter.warnings.iter().cloned().chain(between) {
+        if !narrowed.warnings.contains(&warning) {
+            narrowed.warnings.push(warning);
         }
     }
     narrowed
@@ -1017,6 +1022,129 @@ mod tests {
         let results = run("report", "type:spaceship", SearchOptions::default());
         assert!(results.hits.is_empty());
         assert_eq!(results.warnings.len(), 1, "{:?}", results.warnings);
+    }
+
+    #[test]
+    fn a_folder_narrows_names_and_contents() {
+        let f = fixture();
+        let found = |text: &str, filter: &str| {
+            let results = f.run(&SearchRequest {
+                text: text.into(),
+                filter: filter.into(),
+                ..Default::default()
+            });
+            assert_eq!(results.warnings, Vec::<String>::new(), "{text} / {filter}");
+            let mut names = f.names_of(&results);
+            names.sort();
+            names
+        };
+        // "quarterly" is in the text of three files, all of them in Work;
+        // "report" is in names and texts all over.
+        let work = ["Report Final.docx", "meeting.txt", "report-draft.docx"];
+        assert_eq!(found("quarterly folder:/r/Work", ""), work);
+        assert_eq!(found("quarterly", "folder:/r/Work"), work);
+        assert_eq!(found("quarterly folder:work/", ""), work);
+        assert_eq!(found("quarterly", "folder:!/r/Work"), Vec::<String>::new());
+        assert_eq!(
+            found("quarterly NOT folder:/r/Work", ""),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            found("report", "folder:/r/Taxes;/r/Photos"),
+            ["notes.txt", "report.png"]
+        );
+        assert_eq!(
+            found("report folder:/r;!/r/Work;!/r/Photos", ""),
+            ["notes.txt"]
+        );
+        assert_eq!(
+            found("report", "ext:txt | folder:/r/Photos"),
+            ["notes.txt", "report.png"]
+        );
+        // Without a search, a folder lists what is in it.
+        assert_eq!(
+            found("", "folder:/r/Photos"),
+            ["IMG_0001.jpg", "report.png"]
+        );
+        assert_eq!(
+            found("", "folder:/r/Work ext:txt;xlsx"),
+            ["Budget.xlsx", "meeting.txt"]
+        );
+        // Kinds of files, several of them and all but some.
+        assert_eq!(
+            found("report", "type:image;text"),
+            ["notes.txt", "report.png"]
+        );
+        assert_eq!(found("report", "type:doc ext:!docx"), ["Budget.xlsx"]);
+        assert_eq!(
+            found("report NOT ext:docx AND NOT type:image", ""),
+            ["Budget.xlsx", "notes.txt"]
+        );
+        assert_eq!(found("report", "type:!doc;!image"), ["notes.txt"]);
+    }
+
+    #[test]
+    fn folders_that_would_have_to_be_files_are_explained() {
+        let f = fixture();
+        let run = |text: &str, filter: &str| {
+            f.run(&SearchRequest {
+                text: text.into(),
+                filter: filter.into(),
+                ..Default::default()
+            })
+        };
+        // In what is typed, in a filter, and between the two.
+        for (text, filter) in [
+            ("folder:work ext:docx", ""),
+            ("", "folder:work ext:docx"),
+            ("ext:docx", "folder:"),
+            ("folder:work", "type:document"),
+        ] {
+            let results = run(text, filter);
+            assert!(results.hits.is_empty(), "{text} / {filter}");
+            assert_eq!(results.warnings.len(), 1, "{text} / {filter}");
+            assert!(
+                results.warnings[0].contains("write its path"),
+                "{:?}",
+                results.warnings
+            );
+        }
+        // Which is what finds them.
+        let results = run("folder:work/ ext:docx", "");
+        assert_eq!(results.hits.len(), 2);
+        assert!(results.warnings.is_empty());
+        // A path after a space is one thing to put right, not two.
+        let results = run("folder: /r/Work ext:docx", "");
+        assert_eq!(results.warnings.len(), 1, "{:?}", results.warnings);
+        assert!(results.warnings[0].ends_with("folder:/r/Work"));
+        // A folder that is not there is said to be missing, once.
+        let results = run("report", "folder:/r/Wrok");
+        assert!(results.hits.is_empty());
+        assert_eq!(
+            results.warnings,
+            ["There is no folder \u{201c}/r/Wrok\u{201d} in the index."]
+        );
+    }
+
+    #[test]
+    fn a_misspelt_word_is_corrected_in_a_folder() {
+        let f = fixture();
+        let run = |text: &str| {
+            let results = f.run(&SearchRequest {
+                text: text.into(),
+                ..Default::default()
+            });
+            let mut names = f.names_of(&results);
+            names.sort();
+            (names, results.corrections.len())
+        };
+        assert_eq!(
+            run("reprot folder:/r/Taxes;/r/Photos"),
+            (vec!["notes.txt".to_string(), "report.png".to_string()], 1)
+        );
+        // The name of a folder stays the name of a folder.
+        assert_eq!(run("folder:phtoos"), (vec!["Photos".to_string()], 1));
+        assert_eq!(run("file:phtoos"), (Vec::new(), 0));
     }
 
     #[test]
