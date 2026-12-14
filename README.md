@@ -819,8 +819,10 @@ connection: every file is downloaded once. Switching it off again
     setting.
   - *Reading files kept online · Budget 2025.xlsx · 310 to go* — the file
     that is being fetched and read just now, and how many are left.
-  - *Listing cloud folders in …* — only on Linux, while a cloud drive
-    that is mounted is being listed (see [below](#linux-a-cloud-drive-is-a-mount)).
+  - *Listing cloud folders in …* — while a cloud drive that is a drive
+    or a mount of its own is being listed: the `G:` of Google Drive on
+    [Windows](#windows), a mount on Linux (see
+    [below](#linux-a-cloud-drive-is-a-mount)).
   - *Online files not fetched*, in the colour of a warning — something
     keeps Anything from fetching; pointing at it says what, and `F5`
     tries again.
@@ -879,9 +881,33 @@ are part of Windows 10 and 11 (*Files On-Demand*): a file with a cloud
 next to it in the Explorer is kept online. Anything hands a file back the
 way *Free up space* does it — at once where the provider allows that to
 other programs, and otherwise by marking the file as not needed on this
-device, which the provider then acts on. Google Drive for desktop, when it
-streams (the `G:` drive), keeps what was read in a cache of its own and
-looks after the size of that cache itself.
+device, which the provider then acts on.
+
+The folder of OneDrive is in your home folder, so indexing the home folder
+covers it; so are those of Dropbox, iCloud Drive and Box.
+
+**Google Drive for desktop** does it another way. What it *streams* is on
+a drive of its own — `G:`, unless you chose another letter, or a folder —
+and nothing about a file there says whether its contents are on the
+computer: opening it fetches them, into a cache that Google Drive looks
+after. So Anything takes every file on that drive to be kept online:
+
+- found by name always, and by what is in it with the setting on — read
+  through a copy that is deleted afterwards, as everywhere else. There is
+  nothing to hand back: what Google Drive keeps of a file it was asked
+  for, and for how long, is Google Drive's business.
+- The drive is recognised by what Windows says of it (a volume labelled
+  *Google Drive*) and by where Google Drive's own settings say it is
+  mounted, whatever the folders in it are called in your language.
+  `anything-cli cloud` lists it, and **Settings → Folders** offers it.
+- It is listed after everything else, while the status bar says *Listing
+  cloud folders in …*: every folder of it is a question to Google Drive.
+- A folder that Google Drive *mirrors* is a folder like any other: all of
+  it is on the disk, and it is read as it comes.
+- **If you indexed the drive with a version before 0.8.1:** indexing read
+  every file on it, which had Google Drive download all of it. Now nothing
+  on it is read unless the setting is on. What was read before stays
+  searchable.
 
 #### macOS
 

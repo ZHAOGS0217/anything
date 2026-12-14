@@ -1,8 +1,11 @@
 //! End-to-end tests of the engine: scanning, content indexing, incremental
 //! updates, persistence and live watching.
 
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anything_core::checked::Checked;
@@ -11,6 +14,7 @@ use anything_core::engine::{Engine, EngineOptions, FileTables, Recognition, Watc
 use anything_core::query::{SearchMode, SearchOptions};
 use anything_core::search::{SearchRequest, SearchResults};
 use anything_core::table::ContentState;
+use anything_core::watch::FsWatcher;
 
 const WAIT: Option<Duration> = Some(Duration::from_secs(60));
 
@@ -1015,6 +1019,40 @@ fn change_unseen(env: &Env) {
     std::fs::remove_file(env.docs.join("notes/todo.txt")).unwrap();
 }
 
+/// [`change_unseen`], and the changes are in the past for whoever starts
+/// watching afterwards.
+///
+/// That takes a moment on macOS: what happens to a file is given its
+/// number a little after it happened, a watch starts from the number that
+/// was given last, and an engine that opens within that moment is told of
+/// the changes as if they had come since. It then knows of them, rightly,
+/// which is not what a test of what it does *not* know is after. A watch
+/// of the test's own is told of the changes first — of the last of them,
+/// a file that went, after all the others.
+fn change_unseen_and_over(env: &Env) {
+    let told = Arc::new(Mutex::new(HashSet::new()));
+    let mut watcher = FsWatcher::new({
+        let told = told.clone();
+        move |events| {
+            let names = events.paths.iter().filter_map(|path| path.file_name());
+            told.lock().unwrap().extend(names.map(OsStr::to_os_string));
+        }
+    })
+    .unwrap();
+    // (One of the two, by the kind of watching the system has.)
+    watcher.watch_root(env.docs.to_str().unwrap());
+    for dir in [env.docs.clone(), env.docs.join("notes")] {
+        watcher.watch_dir(dir.to_str().unwrap());
+    }
+    change_unseen(env);
+    wait_for("the system to tell of what changed", || {
+        let told = told.lock().unwrap();
+        ["unseen.txt", "readme.txt", "todo.txt"]
+            .iter()
+            .all(|name| told.contains(OsStr::new(name)))
+    });
+}
+
 fn assert_as_it_was(engine: &Engine) {
     assert_eq!(all(engine, "aardvarks"), Vec::<String>::new());
     assert_eq!(all(engine, "wombats"), Vec::<String>::new());
@@ -1192,7 +1230,7 @@ fn a_folder_that_is_not_there_is_said_to_be_missing_without_a_scan() {
 fn changes_are_followed_without_a_scan_at_the_start() {
     let env = env();
     indexed_to_be_asked(&env);
-    change_unseen(&env);
+    change_unseen_and_over(&env);
     let engine = open(&env, true);
     assert!(engine.wait_idle(WAIT));
     assert_ne!(engine.status().watch, WatchStatus::Off);

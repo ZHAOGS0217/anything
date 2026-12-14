@@ -58,6 +58,10 @@ struct State {
     drive: Option<PathBuf>,
     /// The server does not answer for now.
     drive_is_slow: bool,
+    /// Files that are kept online, which nobody can tell the first time
+    /// it is asked: as it was when their folder was listed by a version
+    /// that did not know their drive for what it is.
+    found_out_late: HashSet<String>,
 }
 
 fn name_of(path: &Path) -> String {
@@ -108,6 +112,9 @@ impl CloudFiles for Cloud {
                 std::thread::sleep(Duration::from_millis(5));
             }
             return true;
+        }
+        if self.state.lock().found_out_late.remove(&name_of(path)) {
+            return false;
         }
         Cloud::is_online(self, path)
     }
@@ -620,6 +627,37 @@ fn a_file_that_came_to_the_computer_is_read_like_any_other() {
     // Neither was fetched, or taken from its owner.
     assert!(env.cloud.log().is_empty());
     assert!(!env.cloud.is_online(&report) && !env.cloud.is_online(&letter));
+}
+
+/// A file that was listed as one that is on the computer, and is kept
+/// online all the same: a version that did not know its drive for cloud
+/// storage listed it, or it went there since. The lanes that read what is
+/// on the computer do not read it, which would fetch it.
+#[test]
+fn a_file_that_turns_out_to_be_kept_online_is_left_to_the_lane_that_fetches() {
+    let env = env();
+    env.online("report.txt", "the wombat objected", 3);
+    env.here("letter.txt", "the numbat abstained", 2);
+    env.cloud.set(|state| {
+        state.found_out_late.insert("report.txt".into());
+    });
+    let engine = env.open();
+    engine.add_root(&env.root()).unwrap();
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(found(&engine, "numbat"), ["letter.txt"]);
+    // Found out when it was to be read, and not read.
+    assert!(found(&engine, "wombat").is_empty());
+    assert!(entry(&engine, "report.txt").online);
+    assert_eq!(state_of(&engine, "report.txt"), ContentState::Pending);
+    let status = engine.status();
+    assert_eq!((status.online.files, status.online.unread), (1, 1));
+    assert!(env.cloud.log().is_empty());
+
+    // Fetched like any other that is kept online, when that is asked for.
+    read_online(&engine);
+    assert!(engine.wait_idle(WAIT));
+    assert_eq!(found(&engine, "wombat"), ["report.txt"]);
+    assert_eq!(env.cloud.fetched(), ["report.txt"]);
 }
 
 #[test]

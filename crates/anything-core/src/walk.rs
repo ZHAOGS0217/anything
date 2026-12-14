@@ -84,15 +84,9 @@ mod attrs {
 
     const HIDDEN: u32 = 0x2;
     const SYSTEM: u32 = 0x4;
-    const REPARSE_POINT: u32 = 0x400;
 
     pub fn hidden(m: &Metadata) -> bool {
         m.file_attributes() & (HIDDEN | SYSTEM) != 0
-    }
-
-    /// Junctions and other reparse points: following them risks loops.
-    pub fn reparse(m: &Metadata) -> bool {
-        m.file_attributes() & REPARSE_POINT != 0
     }
 }
 
@@ -111,10 +105,6 @@ mod attrs {
     pub fn hidden(m: &Metadata) -> bool {
         flags_hidden(m.st_flags())
     }
-
-    pub fn reparse(_: &Metadata) -> bool {
-        false
-    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -122,10 +112,6 @@ mod attrs {
     use std::fs::Metadata;
 
     pub fn hidden(_: &Metadata) -> bool {
-        false
-    }
-
-    pub fn reparse(_: &Metadata) -> bool {
         false
     }
 }
@@ -171,8 +157,6 @@ pub(crate) struct Seen {
     /// Marked hidden or as a system file (Windows), or hidden from the
     /// Finder (macOS).
     pub hidden: bool,
-    /// A junction or another reparse point (Windows).
-    pub reparse: bool,
     /// The contents are not on this computer: cloud storage keeps them
     /// online.
     pub online: bool,
@@ -194,9 +178,7 @@ pub(crate) fn admit(name: &str, seen: Seen, options: &WalkOptions) -> Option<Met
         return None;
     }
     if seen.is_dir {
-        // Junctions and the like are not followed: they create duplicates
-        // and loops.
-        (!seen.reparse).then_some(Meta {
+        Some(Meta {
             is_dir: true,
             size: 0,
             mtime: seen.mtime,
@@ -229,7 +211,9 @@ fn classify(
         // Symbolic links to files are listed (with the target's size and
         // date) but their content is indexed only at the real location.
         // Links to directories are not followed: they create duplicates and
-        // loops.
+        // loops. On Windows that is every reparse point that stands for
+        // something elsewhere: symbolic links, junctions, volumes mounted
+        // as a folder.
         let target = std::fs::metadata(path).ok()?;
         if !target.is_file() {
             return None;
@@ -246,13 +230,17 @@ fn classify(
         // Sockets, pipes, devices.
         return None;
     }
+    // A reparse point of any other kind (Windows) is the folder or file
+    // itself, with somebody looking after it: the folders and files of
+    // cloud storage are of that kind, and the folder of OneDrive shows it
+    // to whoever lists the folder it is in. They are gone into like any
+    // other.
     let metadata = metadata().ok()?;
     let seen = Seen {
         is_dir: file_type.is_dir(),
         size: metadata.len(),
         mtime: mtime_of(&metadata),
         hidden: attrs::hidden(&metadata),
-        reparse: attrs::reparse(&metadata),
         online: file_type.is_file() && options.cloud.is_online(path, &metadata),
     };
     admit(name, seen, options)
@@ -686,6 +674,36 @@ mod tests {
         assert_eq!(names, ["filelink.txt", "real", "real/file.txt"]);
         assert_eq!(found["filelink.txt"].kind, None);
         assert_eq!(found["filelink.txt"].size, 7);
+    }
+
+    /// A junction stands for a folder elsewhere and is not followed. A
+    /// reparse point of any other kind is the folder itself — the folder
+    /// of OneDrive is one, to whoever lists the folder it is in — and
+    /// that is told apart by what kind of entry the system says it is,
+    /// not by the attribute both of them have.
+    #[cfg(windows)]
+    #[test]
+    fn junctions_are_not_followed() {
+        use std::os::windows::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::write(root.join("real/file.txt"), "content").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(root.join("junction"))
+            .arg(root.join("real"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let junction = std::fs::symlink_metadata(root.join("junction")).unwrap();
+        assert!(junction.file_attributes() & 0x400 != 0);
+        assert!(junction.file_type().is_symlink());
+        let found = run(&root, &options(), &[]);
+        let names: Vec<&str> = found.keys().map(String::as_str).collect();
+        assert_eq!(names, ["real", "real/file.txt"]);
+        assert!(classify_path(root.to_str().unwrap(), "junction", &options()).is_none());
+        assert!(classify_path(root.to_str().unwrap(), "real", &options()).is_some());
     }
 
     #[test]

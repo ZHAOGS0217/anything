@@ -547,7 +547,18 @@ searching, nothing sent anywhere.
 - **What "online" is** (`cloud.rs`, `CloudFiles`). On Windows, a file with
   one of the attributes `RECALL_ON_DATA_ACCESS`, `RECALL_ON_OPEN` or
   `OFFLINE`: the placeholders of the cloud files filter (OneDrive, Dropbox,
-  iCloud Drive, Box) and what older software marks as kept elsewhere. On
+  iCloud Drive, Box) and what older software marks as kept elsewhere — or
+  any file on the drive that Google Drive for desktop streams to, which
+  marks nothing: its files have the attributes of files on a disk, and
+  reading one downloads it. That drive is told by its volume
+  (`cloudfolders::stream_drives`): a FAT32 file system with the label
+  "Google Drive" (or "account - Google Drive"), which no real disk can
+  have, the label being longer than FAT32 allows; and the place that
+  `PerAccountPreferences` under `HKCU\Software\Google\DriveFS` names as
+  `mount_point_path`, a drive letter or a folder. Like a mount on Linux it
+  is far (`is_far`), reading from it leaves nothing to give back
+  (`fetches_in_place` is false for its paths), and its files stay marked
+  online after they were read. On
   macOS, `SF_DATALESS`: iCloud Drive and every File Provider. On Linux
   there are no placeholders; a file is online when it is on a mount whose
   type says cloud (`fuse.rclone`, `fuse.onedriver`, … — the list is in
@@ -608,15 +619,31 @@ searching, nothing sent anywhere.
 - **Elsewhere.** `extract_document` and `PageViewer::view` refuse a file
   whose contents would come to stay (`cloud::stays_when_read`): a file can
   go online between being listed and being read. The first two lanes hand
-  such a file over to the third instead of calling it unreadable. The
+  such a file over to the third instead of calling it unreadable, and
+  they ask before they read (`not_here`), about any file that is kept
+  online, also where reading would leave nothing behind: an index made
+  before a drive was known for cloud storage has its files down as files
+  of a disk until the drive is listed again, and reading them meanwhile
+  would download them. The
   preview shows the stored text and draws no pages of a file that is
   online.
 - **Listing** (`walk.rs`). Placeholders are listed from the disk, like any
-  other file. A mount is not: every folder of it is a question to a
+  other file, and the folders that hold them are gone into like any other
+  folder. On Windows they are reparse points, which the walk must not
+  take for links: a link (a symbolic link, a junction, a volume mounted
+  as a folder) is what the system calls a *name surrogate*, and that is
+  what is not followed; the tag of cloud files is none. Windows keeps the
+  reparse points of cloud files from programs that are no part of it,
+  with one exception: the folder that is registered with the filter — the
+  folder of OneDrive — shows the attribute to whoever lists the folder it
+  is in. Until 0.8.1 the walk left out every folder with the attribute,
+  and so all of OneDrive whenever the home folder was indexed. A mount is
+  not listed from the disk: every folder of it is a question to a
   server, and one answer can take as long as a thousand folders of the
   disk. The walk therefore keeps two piles of folders, those that are
-  near and those that are far (`CloudFiles::is_far`, on Linux: under the
-  mount point of a cloud drive), and takes from the second only when the
+  near and those that are far (`CloudFiles::is_far`: on Linux under the
+  mount point of a cloud drive, on Windows on the drive that Google Drive
+  streams to), and takes from the second only when the
   first is empty; while near folders are still being listed, and so may
   bring more, half the threads stay out of the far ones. Before that, a
   walk that came by the mount went into it with every thread, and the

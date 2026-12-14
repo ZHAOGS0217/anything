@@ -1192,7 +1192,6 @@ pub fn list(
                     size: entry.size,
                     mtime: entry.mtime,
                     hidden: entry.attributes & (ATTRIBUTE_HIDDEN | ATTRIBUTE_SYSTEM) != 0,
-                    reparse: false,
                     online: !entry.is_dir
                         && entry.attributes
                             & (ATTRIBUTE_OFFLINE
